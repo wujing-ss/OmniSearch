@@ -341,24 +341,7 @@ impl OmniSearchApp {
             changed = true;
         }
         ui.add_space(10.);
-        ui.label(RichText::new("索引数据库").font(bold(14.)).color(INK));
-        let db = self.coordinator.index_db_path();
-        ui.label(
-            RichText::new(db.display().to_string())
-                .size(12.5)
-                .color(MUTED),
-        );
-        if ui
-            .add(
-                egui::Button::new(RichText::new("在资源管理器中定位").color(palette.text))
-                    .rounding(15.),
-            )
-            .clicked()
-        {
-            if let Err(e) = actions::reveal_in_explorer(db) {
-                self.set_toast(format!("定位失败：{e}"));
-            }
-        }
+        self.data_directory(ui);
         changed
     }
 
@@ -539,8 +522,7 @@ impl OmniSearchApp {
                         self.config.favorites.retain(|v| v != &p);
                         self.save_apps(ui.ctx());
                     }
-                    ui.add(egui::Label::new(p.display().to_string()).truncate())
-                        .on_hover_text(p.display().to_string());
+                    ui.add(egui::Label::new(p.display().to_string()).truncate());
                 });
             }
             ui.add_space(12.);
@@ -618,23 +600,54 @@ impl OmniSearchApp {
             }
             for (path, reason) in h.issues.iter().skip(self.tools.issue_page * 50).take(50) {
                 ui.add_space(6.);
-                if ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new(path.display().to_string()).color(self.palette.text),
-                        )
-                        .truncate()
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_text(path.display().to_string())
-                    .clicked()
-                {
+                if issue_path(ui, path, self.palette.text).clicked() {
                     let _ = actions::reveal_in_explorer(path);
                 }
                 ui.label(RichText::new(reason).color(MUTED).size(12.));
             }
         }
         false
+    }
+
+    fn data_directory(&mut self, ui: &mut Ui) {
+        let dir = crate::storage::directory();
+        ui.label(RichText::new("数据目录").font(bold(14.)).color(INK));
+        ui.add(egui::Label::new(dir.display().to_string()).truncate());
+        ui.label(
+            RichText::new("存放索引、配置、使用记录和图片向量库。更改后将重启并迁移现有数据。")
+                .size(12.)
+                .color(MUTED),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("定位索引数据库").clicked() {
+                if let Err(e) = actions::reveal_in_explorer(self.coordinator.index_db_path()) {
+                    self.set_toast(format!("定位失败：{e}"));
+                }
+            }
+            let owner = self.ensure_hwnd();
+            let choice = if ui.button("选择新目录…").clicked() {
+                actions::pick_directory(owner)
+            } else if dir != crate::storage::default_dir() && ui.button("迁回默认目录").clicked()
+            {
+                Ok(Some(crate::storage::default_dir()))
+            } else {
+                return;
+            };
+            let result = choice.and_then(|choice| {
+                let Some(target) = choice else {
+                    return Ok(false);
+                };
+                crate::storage::restart_to_move(owner, &target, &self.config)
+            });
+            match result {
+                Ok(true) => {
+                    self.tray_handle.shutdown();
+                    std::process::exit(0);
+                }
+                Err(err) => self.set_toast(format!("无法迁移：{err}")),
+                Ok(false) => {}
+            }
+        });
     }
 
     fn general(&mut self, ui: &mut Ui) -> bool {
@@ -713,12 +726,7 @@ impl OmniSearchApp {
             }
         });
         ui.add_space(10.);
-        ui.label(RichText::new("配置文件").font(bold(14.)).color(INK));
-        ui.label(
-            RichText::new(AppConfig::config_path().display().to_string())
-                .size(12.5)
-                .color(MUTED),
-        );
+        self.data_directory(ui);
         ui.add_space(20.);
         let reload = ui
             .add(primary_button(palette, "保存并重新索引", 90.))
@@ -865,4 +873,39 @@ mod tests {
             detail_box
         );
     }
+}
+
+fn issue_path(ui: &mut Ui, path: &std::path::Path, color: Color32) -> egui::Response {
+    // Truncated egui labels already show the full text on hover.
+    ui.add(
+        egui::Label::new(RichText::new(path.display().to_string()).color(color))
+            .truncate()
+            .sense(Sense::click()),
+    )
+}
+
+#[test]
+fn truncated_issue_has_one_tooltip() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.interaction.tooltip_delay = 0.);
+    let path = "long-directory/".repeat(6) + "example.txt";
+    let mut count = 0;
+    for i in 0..5 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 400.))),
+            time: Some(i as f64),
+            events: vec![egui::Event::PointerMoved(pos2(25., 16.))],
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_max_width(170.);
+                issue_path(ui, path.as_ref(), INK);
+            });
+        });
+        count = out.shapes.iter().filter(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if !t.galley.elided && t.galley.text() == path)
+        }).count();
+    }
+    assert_eq!(count, 1);
 }

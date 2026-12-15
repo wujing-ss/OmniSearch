@@ -293,6 +293,9 @@ impl LocalIndexEngine {
                         continue;
                     }
                     let path = item.path();
+                    if crate::storage::is_data_file(&path) {
+                        continue;
+                    }
                     let is_dir = item.file_type().is_dir();
                     if !is_dir && content_types.allows_path(&path) {
                         if let Ok(m) = item.metadata() {
@@ -467,7 +470,9 @@ impl LocalIndexEngine {
                         if should_process {
                             for path in event.paths {
                                 let path = normalize_watch_path(path, &roots);
-                                if in_scope(&path, &roots, &exclude_set) {
+                                if !crate::storage::is_data_file(&path)
+                                    && in_scope(&path, &roots, &exclude_set)
+                                {
                                     if dirty_paths.is_empty() {
                                         first_event = Instant::now();
                                     }
@@ -851,6 +856,9 @@ fn sync_dirty_paths(
                 let is_dir = meta.is_dir();
                 let known = store.read().unwrap().dirs.contains_key(&path);
                 let update = |path: &Path, meta: &std::fs::Metadata| {
+                    if crate::storage::is_data_file(path) {
+                        return;
+                    }
                     {
                         let mut guard = store.write().unwrap();
                         guard.upsert(path, meta.is_dir());
@@ -981,7 +989,7 @@ fn expand_and_prioritize_roots(
                 for entry in rd.flatten() {
                     let path = entry.path();
                     let name_lower = entry.file_name().to_string_lossy().to_lowercase();
-                    if exclude_set.contains(&name_lower) {
+                    if exclude_set.contains(&name_lower) || crate::storage::is_data_file(&path) {
                         continue;
                     }
                     if let Ok(ft) = entry.file_type() {

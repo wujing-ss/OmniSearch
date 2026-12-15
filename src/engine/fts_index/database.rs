@@ -87,10 +87,7 @@ impl FtsDatabases {
 }
 
 pub(super) fn default_db_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("OmniSearch")
-        .join("index.db")
+    crate::storage::directory().join("index.db")
 }
 
 pub(super) fn query_counts(conn: &Connection) -> (usize, usize) {

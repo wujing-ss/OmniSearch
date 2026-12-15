@@ -4,6 +4,7 @@ pub mod autostart;
 pub mod fonts;
 pub mod hotkey;
 pub mod icon;
+pub mod renderer;
 pub mod shell_icon;
 pub mod tray;
 pub mod window;

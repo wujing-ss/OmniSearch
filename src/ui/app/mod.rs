@@ -222,19 +222,8 @@ impl OmniSearchApp {
                 }
             });
     }
-}
 
-impl eframe::App for OmniSearchApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::TRANSPARENT.to_array()
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let _ = self.ensure_hwnd();
-        if !self.window.window_visible && ctx.cumulative_pass_nr() == 0 {
-            // eframe shows the native window after its first paint, even on tray startup.
-            self.hide_window(ctx);
-        }
+    pub(crate) fn update(&mut self, ctx: &egui::Context) {
         if self.window.window_visible && !self.window.positioned_once {
             self.position_initial_window(ctx);
         }
@@ -520,6 +509,8 @@ mod tests {
         app.tools.popup = None;
         app.show_settings = true;
         for page in [
+            settings::Page::Roots,
+            settings::Page::General,
             settings::Page::Formats,
             settings::Page::Launchers,
             settings::Page::Health,

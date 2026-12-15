@@ -28,9 +28,12 @@ jobs:
         run: cargo build --release --locked
 
       - name: Package release archive
+        id: package
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "manual" }
+          $notes = "docs/releases/$tag.md"
+          if (Test-Path -LiteralPath $notes) { "notes=$notes" >> $env:GITHUB_OUTPUT }
           $staging = "dist/OmniSearch-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           Copy-Item "target/release/omnisearch.exe" "$staging/"
@@ -43,4 +46,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: OmniSearch-${{ github.ref_name }}-windows-x64.zip
+          body_path: ${{ steps.package.outputs.notes }}
           generate_release_notes: true

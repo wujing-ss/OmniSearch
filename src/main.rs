@@ -8,6 +8,7 @@ mod model;
 mod ocr;
 mod platform;
 mod plugins;
+mod storage;
 mod ui;
 
 use crate::config::AppConfig;
@@ -87,7 +88,7 @@ fn load_chinese_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--ocr-worker")
@@ -95,101 +96,118 @@ fn main() -> eframe::Result<()> {
         ocr::worker();
         return Ok(());
     }
-    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+    let restarting = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--restart-storage");
+    let mut guard = SingleInstanceGuard::acquire();
+    if restarting {
+        for _ in 0..200 {
+            if guard.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            guard = SingleInstanceGuard::acquire();
+        }
+    }
+    let Some(_instance_guard) = guard else {
         return Ok(());
     };
+    if let Err(err) = storage::initialize(restarting) {
+        storage::notice(&format!(
+            "无法打开数据目录。请检查磁盘和目录设置后重试。\n{err:#}"
+        ));
+        return Ok(());
+    }
 
     let config = AppConfig::load();
     let start_hidden =
         std::env::args().any(|a| a == "--background" || a == "--minimized") && !config.pinned;
 
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_decorations(false)
-            .with_window_level(window::window_level(config.pinned))
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_taskbar(false)
-            .with_visible(!start_hidden)
-            .with_icon(icon::create_egui_icon())
-            .with_inner_size([BAR_WIDTH, COMPACT_HEIGHT])
-            .with_title("OmniSearch"),
-        ..Default::default()
+    let viewport = egui::ViewportBuilder::default()
+        .with_decorations(false)
+        .with_window_level(window::window_level(config.pinned))
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_visible(false)
+        .with_icon(icon::create_egui_icon())
+        .with_inner_size([BAR_WIDTH, COMPACT_HEIGHT])
+        .with_title("OmniSearch");
+    platform::renderer::run(viewport, !start_hidden, move |ctx, hwnd| {
+        create_app(config, start_hidden, ctx, hwnd)
+    })
+}
+
+fn create_app(
+    config: AppConfig,
+    start_hidden: bool,
+    ctx: egui::Context,
+    hwnd: isize,
+) -> OmniSearchApp {
+    load_chinese_fonts(&ctx);
+    let (search_tx, search_rx) = mpsc::channel::<SearchEvent>();
+    let (hotkey_tx, hotkey_rx) = mpsc::channel::<()>();
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+
+    let app_hwnd = Arc::new(AtomicIsize::new(hwnd));
+    let is_visible = Arc::new(AtomicBool::new(!start_hidden));
+
+    let on_index_change: engine::IndexChanged = {
+        let ctx = ctx.clone();
+        let visible = Arc::clone(&is_visible);
+        Arc::new(move || {
+            if visible.load(std::sync::atomic::Ordering::Relaxed) {
+                ctx.request_repaint();
+            }
+        })
     };
 
-    eframe::run_native(
-        "OmniSearch",
-        native_options,
-        Box::new(move |cc| {
-            load_chinese_fonts(&cc.egui_ctx);
+    let db_path = FtsIndexEngine::default_db_path();
+    let fts_index = FtsIndexEngine::open(
+        &db_path,
+        TwoCharStrategy::BigramIndex,
+        Some(Arc::clone(&on_index_change)),
+        true,
+    )
+    .expect("failed to open index.db");
 
-            let (search_tx, search_rx) = mpsc::channel::<SearchEvent>();
-            let (hotkey_tx, hotkey_rx) = mpsc::channel::<()>();
-            let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+    fts_index.set_index_policy(config.indexing);
+    let local_index = LocalIndexEngine::new(
+        config.index_roots.clone(),
+        config.exclude_dirs.clone(),
+        config.content_types.clone(),
+        Some(Arc::clone(&fts_index)),
+        Some(on_index_change),
+        Arc::new(
+            engine::usage::Usage::open(&db_path.with_file_name("usage.db"))
+                .or_else(|_| engine::usage::Usage::open(std::path::Path::new(":memory:")))
+                .expect("usage database"),
+        ),
+    );
+    let coordinator = Coordinator::new(local_index, fts_index, search_tx, ctx.clone());
 
-            let app_hwnd = Arc::new(AtomicIsize::new(window::find_omnisearch_hwnd()));
-            let is_visible = Arc::new(AtomicBool::new(!start_hidden));
+    hotkey::start_double_ctrl_hook(
+        hotkey_tx,
+        ctx.clone(),
+        Arc::clone(&app_hwnd),
+        Arc::clone(&is_visible),
+    );
+    let tray_handle = tray::start_system_tray(
+        tray_tx,
+        ctx.clone(),
+        Arc::clone(&app_hwnd),
+        Arc::clone(&is_visible),
+    );
 
-            let on_index_change: engine::IndexChanged = {
-                let ctx = cc.egui_ctx.clone();
-                let visible = Arc::clone(&is_visible);
-                Arc::new(move || {
-                    if visible.load(std::sync::atomic::Ordering::Relaxed) {
-                        ctx.request_repaint();
-                    }
-                })
-            };
-
-            let db_path = FtsIndexEngine::default_db_path();
-            let fts_index = FtsIndexEngine::open(
-                &db_path,
-                TwoCharStrategy::BigramIndex,
-                Some(Arc::clone(&on_index_change)),
-                true,
-            )
-            .expect("failed to open index.db");
-
-            fts_index.set_index_policy(config.indexing);
-            let local_index = LocalIndexEngine::new(
-                config.index_roots.clone(),
-                config.exclude_dirs.clone(),
-                config.content_types.clone(),
-                Some(Arc::clone(&fts_index)),
-                Some(on_index_change),
-                Arc::new(
-                    engine::usage::Usage::open(&db_path.with_file_name("usage.db"))
-                        .or_else(|_| engine::usage::Usage::open(std::path::Path::new(":memory:")))
-                        .expect("usage database"),
-                ),
-            );
-            let coordinator =
-                Coordinator::new(local_index, fts_index, search_tx, cc.egui_ctx.clone());
-
-            hotkey::start_double_ctrl_hook(
-                hotkey_tx,
-                cc.egui_ctx.clone(),
-                Arc::clone(&app_hwnd),
-                Arc::clone(&is_visible),
-            );
-            let tray_handle = tray::start_system_tray(
-                tray_tx,
-                cc.egui_ctx.clone(),
-                Arc::clone(&app_hwnd),
-                Arc::clone(&is_visible),
-            );
-
-            Ok(Box::new(OmniSearchApp::new(
-                config,
-                coordinator,
-                search_rx,
-                hotkey_rx,
-                tray_rx,
-                tray_handle,
-                app_hwnd,
-                is_visible,
-                start_hidden,
-                cc.egui_ctx.clone(),
-            )))
-        }),
+    OmniSearchApp::new(
+        config,
+        coordinator,
+        search_rx,
+        hotkey_rx,
+        tray_rx,
+        tray_handle,
+        app_hwnd,
+        is_visible,
+        start_hidden,
+        ctx,
     )
 }

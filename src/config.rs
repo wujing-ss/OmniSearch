@@ -313,10 +313,7 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("OmniSearch")
-            .join("config.json")
+        crate::storage::directory().join("config.json")
     }
 
     fn migrate_legacy_defaults_with_drives(

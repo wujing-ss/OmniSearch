@@ -41,7 +41,8 @@ flowchart TD
 | [main.rs](../src/main.rs) | 启动、单实例、装配引擎和窗口 | 软件启动后创建了什么 |
 | [config.rs](../src/config.rs) | 用户配置、默认值、迁移与 `.bak` 容错 | 某个设置如何保存与兼容旧版 |
 | [model.rs](../src/model.rs) | 查询意图、统一命中、索引状态与事件类型 | 模块之间传递什么数据 |
-| [ui/app/mod.rs](../src/ui/app/mod.rs) | `OmniSearchApp` 主入口、`render` 与 `eframe::App` | 主帧循环如何衔接各 UI 子模块 |
+| [platform/renderer.rs](../src/platform/renderer.rs) | winit 事件循环、egui 绘制和 Windows 分层窗口合成 | 透明区域变黑、窗口重绘与尺寸变化 |
+| [ui/app/mod.rs](../src/ui/app/mod.rs) | `OmniSearchApp` 主入口、`render` 与 `update` | 主帧循环如何衔接各 UI 子模块 |
 | [ui/app/state.rs](../src/ui/app/state.rs) | 布局常量、延迟统计 `SearchLatency`、`WindowState`、模式状态 | UI 状态与模式切换 |
 | [ui/app/search_bar.rs](../src/ui/app/search_bar.rs) | 搜索框、模式标签栏、目录限定胶囊、拖拽区 | 搜索输入与标签切换交互 |
 | [ui/app/results.rs](../src/ui/app/results.rs) | 结果列表、选中/多选、预览面板、状态栏 | 结果展示、预览与悬停操作 |
@@ -164,7 +165,7 @@ stateDiagram-v2
 
 主界面拆分为高内聚子模块，不再在 `app.rs` 中混杂搜索业务与大段窗口/设置代码：
 
-- `mod.rs`：`OmniSearchApp` 组装、主渲染骨架 `render()` 与 `eframe::App::update()`。
+- `mod.rs`：`OmniSearchApp` 组装、主渲染骨架 `render()` 与 `update()`。
 - `state.rs`：尺寸常量、`SearchLatency`、`WindowState` 以及模式/推荐等轻量状态方法。
 - `search_bar.rs`：顶栏 Logo、拖拽热区、模式标签滑动动画、目录限定胶囊与输入框。
 - `results.rs`：结果列表虚拟化渲染、拼音/摘要高亮、右侧预览区与底部状态栏。
@@ -172,6 +173,12 @@ stateDiagram-v2
 - `events.rs`：搜索刷新、事件排空、系统热键/托盘指令、打开/定位/复制路径与后台刷新。
 - `shortcuts.rs`：全局键盘导航、历史查询、多选标记、快捷操作弹窗与健康检查轮询。
 - `settings.rs` + `settings/appearance.rs` + `settings/plugins.rs`：8 个设置分页及外观主题色、图片插件设置。
+
+### Windows 窗口透明度
+
+`egui_glow` 将界面绘制到 OpenGL 后缓冲区。`LayeredSurface` 复用一张 32 位位图，通过 `UpdateLayeredWindow(ULW_ALPHA)` 一次提交整帧，保留圆角和光晕的逐像素透明度。此后调用 `swap_buffers` 会在部分 Windows 环境中用不透明画面覆盖该帧，导致搜索框四周显示黑色矩形。
+
+验证时将搜索框置顶并完整显示在桌面上，运行 `cargo test --release --locked --test window_alpha -- --ignored`。测试在窗口后方依次放置深色和浅色背景，读取桌面最终像素，检查四角是否随背景变化、搜索框是否保持不透明。
 
 ## 8. 并发策略与本地数据目录
 
@@ -184,7 +191,7 @@ stateDiagram-v2
 | 高速 | 6 | 4 |
 | 极速 | 8 | 6 |
 
-所有用户数据、数据库和插件缓存路径完全保持向后兼容：
+下表列出默认位置。[storage.rs](../src/storage.rs) 在取得单实例锁后、启动索引线程前解析数据目录。迁移通过 SQLite 备份接口读取已提交的 WAL 数据，校验新库后原子替换默认目录下的 `data-dir.json`。配置、主索引、使用记录和图片向量库跟随新位置，插件运行环境和模型保留原位。
 
 | 本地路径 | 内容 |
 |---|---|

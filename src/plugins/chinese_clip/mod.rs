@@ -24,7 +24,7 @@ const REQUIRED_FILES: &[&str] = &[
     "vocab.txt",
 ];
 
-fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     plugin_data_dir(RELATIVE_DIR, "无法定位本地目录")
 }
 
@@ -174,9 +174,7 @@ impl Service {
         #[cfg(test)]
         let cache = db.with_extension("test-vectors.db");
         #[cfg(not(test))]
-        let Ok(cache) = root().map(|d| d.join("vectors.db")) else {
-            return;
-        };
+        let cache = crate::storage::vectors();
         let options =
             json!({"db":db,"roots":cfg.index_roots,"dirs":t.ocr_dirs,"exclude":cfg.exclude_dirs});
         let (tx, commands) = mpsc::channel();
