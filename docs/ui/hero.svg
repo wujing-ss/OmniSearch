@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="356" viewBox="0 0 1200 356" role="img" aria-labelledby="title desc">
+<title id="title">OmniSearch</title>
+<desc id="desc">双击 Ctrl，搜索 Windows 应用、文件和正文</desc>
+<defs>
+  <linearGradient id="sky" x2="1" y2=".6"><stop stop-color="#f3faff"/><stop offset=".55" stop-color="#d9edff"/><stop offset="1" stop-color="#d7dfff"/></linearGradient>
+  <radialGradient id="water"><stop stop-color="#84d2ff"/><stop offset="1" stop-color="#84d2ff" stop-opacity="0"/></radialGradient>
+  <radialGradient id="mint"><stop stop-color="#a3fbe5"/><stop offset="1" stop-color="#a3fbe5" stop-opacity="0"/></radialGradient>
+  <linearGradient id="ink" x2="1" y2="1"><stop stop-color="#009cef"/><stop offset=".55" stop-color="#256afa"/><stop offset="1" stop-color="#664ef5"/></linearGradient>
+  <linearGradient id="ice" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset=".6" stop-color="#f8fcff"/><stop offset="1" stop-color="#e6efff"/></linearGradient>
+  <linearGradient id="edge"><stop stop-color="#f4fbff"/><stop offset=".11" stop-color="#cddffc"/><stop offset=".85" stop-color="#abc7fa"/><stop offset="1" stop-color="#e3f1ff"/></linearGradient>
+  <filter id="shadow" x="-70%" y="-60%" width="240%" height="260%"><feDropShadow dx="0" dy="20" stdDeviation="15" flood-color="#265acc" flood-opacity=".23"/></filter>
+  <clipPath id="frame"><rect width="1200" height="356" rx="32"/></clipPath>
+  <path id="star" d="M0-30Q3-4 29 0Q3 3 0 30Q-3 4-29 0Q-3-4 0-30Z"/>
+  <g id="key" filter="url(#shadow)">
+    <rect y="6" width="172" height="148" rx="34" fill="url(#edge)" stroke="#a5c6f7"/>
+    <rect width="172" height="135" rx="33" fill="url(#ice)" stroke="white" stroke-width="3"/>
+    <text x="86" y="85" text-anchor="middle" font-size="50" font-weight="600" fill="#2754ad" font-family="Segoe UI,Arial,sans-serif">Ctrl</text>
+  </g>
+</defs>
+<g clip-path="url(#frame)">
+  <rect width="1200" height="356" fill="url(#sky)"/>
+  <ellipse cx="714" cy="329" rx="610" ry="275" fill="url(#water)"/>
+  <ellipse cx="1125" cy="365" rx="424" ry="296" fill="url(#mint)"/>
+  <path d="M-50 254C250 452 429 156 722 258S1020 319 1240 154V380H-50Z" fill="#fff" opacity=".32"/>
+  <g fill="none" stroke="white" stroke-width="1.6" opacity=".66">
+  <path d="M-20 279C290 407 460 163 729 259S1020 307 1230 119"/>
+  <path d="M-20 284C290 415 460 174 729 264S1020 302 1230 112"/>
+  <path d="M-20 289C290 423 460 185 729 269S1020 297 1230 105"/>
+  <path d="M-20 294C290 431 460 196 729 274S1020 292 1230 98"/>
+  <path d="M-20 299C290 439 460 207 729 279S1020 287 1230 91"/>
+  <path d="M-20 304C290 447 460 218 729 284S1020 282 1230 84"/>
+  <path d="M-20 309C290 455 460 229 729 289S1020 277 1230 77"/>
+  <path d="M-20 314C290 463 460 240 729 294S1020 272 1230 70"/>
+  <path d="M-20 319C290 471 460 251 729 299S1020 267 1230 63"/>
+  <path d="M-20 324C290 479 460 262 729 304S1020 262 1230 56"/>
+  <path d="M-20 329C290 487 460 273 729 309S1020 257 1230 49"/>
+  <path d="M-20 334C290 495 460 284 729 314S1020 252 1230 42"/>
+  <path d="M-20 339C290 503 460 295 729 319S1020 247 1230 35"/>
+  <path d="M-20 344C290 511 460 306 729 324S1020 242 1230 28"/>
+  <path d="M-20 349C290 519 460 317 729 329S1020 237 1230 21"/>
+  </g>
+  <g transform="translate(86 124)" fill="none" stroke="url(#ink)" stroke-width="10" stroke-linecap="round">
+    <path d="M43 6A35 35 0 1 0 74 38M65 68L88 91"/>
+    <use href="#star" transform="translate(73 9) scale(.84)" fill="url(#ink)" stroke="none"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif">
+    <text x="201" y="198" font-size="84" letter-spacing="-4" font-weight="700" fill="#112e60">Omni<tspan fill="url(#ink)">Search</tspan></text>
+    <text x="91" y="244" font-size="23" font-weight="600" letter-spacing="4" fill="#386095">LOCAL SEARCH FOR WINDOWS</text>
+  </g>
+  <use href="#key" transform="translate(723 121) rotate(-12 86 75)"/>
+  <use href="#key" transform="translate(925 73) rotate(10 86 75)"/>
+  <use href="#star" fill="#fff" transform="translate(889 64) scale(.91)"/>
+  <use href="#star" fill="#4e86ff" transform="translate(1123 223) scale(.66)"/>
+  <use href="#star" fill="#fff" transform="translate(1096 251) scale(.35)"/>
+</g>
+</svg>
