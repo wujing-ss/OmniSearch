@@ -1,10 +1,16 @@
 //! The locator stays in AppData. All data paths are fixed for the process lifetime.
 use anyhow::{ensure, Context, Result};
-use rusqlite::{Connection, DatabaseName, OpenFlags};
+use rusqlite::{
+    backup::{Backup, StepResult},
+    Connection, OpenFlags,
+};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use windows::Win32::UI::Shell::{
+    CLSID_ProgressDialog, IProgressDialog, PROGDLG_NOCANCEL, PROGDLG_NOTIME,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
@@ -102,7 +108,15 @@ pub fn initialize(restarting: bool) -> Result<()> {
             fs::remove_file(request)?;
             let target: PathBuf = serde_json::from_slice(&data)?;
             let vectors = vector_path(&current, &home);
-            let leftovers = migrate(&home, &current, &target, &vectors)?;
+            let _sta = crate::platform::ComStaGuard::enter();
+            let dialog = _sta
+                .as_ref()
+                .and_then(|_| MigrationDialog::open(&target).ok());
+            let leftovers = migrate(&home, &current, &target, &vectors, |stage, percent| {
+                if let Some(dialog) = &dialog {
+                    dialog.show(stage, percent);
+                }
+            })?;
             current = target;
             Ok(leftovers)
         })();
@@ -185,9 +199,61 @@ pub fn restart_to_move(
     Ok(true)
 }
 
+// The main window does not exist yet. The shell pumps its own dialog while
+// SQLite is busy, including during quick_check where there is no page count.
+struct MigrationDialog(IProgressDialog);
+
+impl MigrationDialog {
+    fn open(target: &Path) -> windows::core::Result<Self> {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        unsafe {
+            let dialog: IProgressDialog =
+                CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetTitle(windows::core::w!("OmniSearch 数据迁移"))?;
+            dialog.SetLine(
+                1,
+                windows::core::w!("正在准备迁移，请勿拔出磁盘…"),
+                false,
+                None,
+            )?;
+            dialog.SetLine(
+                2,
+                &windows::core::HSTRING::from(target.as_os_str()),
+                true,
+                None,
+            )?;
+            dialog.StartProgressDialog(None, None, PROGDLG_NOCANCEL | PROGDLG_NOTIME, None)?;
+            Ok(Self(dialog))
+        }
+    }
+
+    fn show(&self, stage: &str, percent: u8) {
+        unsafe {
+            let _ = self
+                .0
+                .SetLine(1, &windows::core::HSTRING::from(stage), false, None);
+            let _ = self.0.SetProgress64(percent.into(), 100);
+        }
+    }
+}
+
+impl Drop for MigrationDialog {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.StopProgressDialog();
+        }
+    }
+}
+
 // Run before starting workers, under the single-instance guard. SQLite backup
 // includes committed WAL pages even when the previous process exited abruptly.
-fn migrate(home: &Path, source: &Path, target: &Path, vectors: &Path) -> Result<bool> {
+fn migrate(
+    home: &Path,
+    source: &Path,
+    target: &Path,
+    vectors: &Path,
+    mut report: impl FnMut(&str, u8),
+) -> Result<bool> {
     validate(source, target)?;
     ensure!(
         source.join("config.json").is_file() && source.join("index.db").is_file(),
@@ -206,6 +272,7 @@ fn migrate(home: &Path, source: &Path, target: &Path, vectors: &Path) -> Result<
                 continue;
             }
             let to = target.join(name);
+            report(&format!("正在复制 {name}"), 0);
             let mut out = File::create_new(&to).with_context(|| to.display().to_string())?;
             created.push(to.clone());
             if name.ends_with(".db") {
@@ -214,9 +281,28 @@ fn migrate(home: &Path, source: &Path, target: &Path, vectors: &Path) -> Result<
                 // Open WAL in normal mode first so SQLite recovers and removes the
                 // previous process's shared-memory file when closing this connection.
                 db.execute_batch("BEGIN EXCLUSIVE; COMMIT;")?;
-                db.backup(DatabaseName::Main, &to, None)
-                    .with_context(|| format!("复制 {name}"))?;
-                let copy = Connection::open(&to)?;
+                let mut copy = Connection::open(&to)?;
+                {
+                    let backup = Backup::new(&db, &mut copy)?;
+                    let mut last = 0;
+                    loop {
+                        match backup.step(256).with_context(|| format!("复制 {name}"))? {
+                            StepResult::Done => break,
+                            StepResult::More => {
+                                let p = backup.progress();
+                                let percent = (100 * i64::from(p.pagecount - p.remaining)
+                                    / i64::from(p.pagecount.max(1)))
+                                    as u8;
+                                if percent > last {
+                                    report(&format!("正在复制 {name}  {percent}%"), percent);
+                                    last = percent;
+                                }
+                            }
+                            _ => anyhow::bail!("{name} 仍被占用，请关闭相关程序后重试"),
+                        }
+                    }
+                }
+                report(&format!("{name} 复制完成，正在校验…"), 100);
                 let check: String =
                     copy.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
                 ensure!(check == "ok", "{name} 校验失败：{check}");
@@ -238,6 +324,7 @@ fn migrate(home: &Path, source: &Path, target: &Path, vectors: &Path) -> Result<
             }
             originals.push(from);
         }
+        report("正在切换数据目录…", 100);
         let temp = home.join("data-dir.json.new");
         let mut file = File::create_new(&temp)?;
         created.push(temp.clone());
@@ -254,6 +341,7 @@ fn migrate(home: &Path, source: &Path, target: &Path, vectors: &Path) -> Result<
         return Err(error);
     }
     // The locator is committed. Cleanup failures must never switch us back.
+    report("正在清理旧文件…", 100);
     let mut leftovers = false;
     for path in originals {
         if fs::remove_file(path).is_err() {
@@ -308,7 +396,7 @@ mod tests {
         fs::copy(base.join("old.shm"), home.join("index.db-shm")).unwrap();
         fs::copy(base.join("old.db"), home.join("index.db")).unwrap();
         fs::copy(base.join("old.wal"), home.join("index.db-wal")).unwrap();
-        assert!(!migrate(&home, &home, &target, &base.join("legacy.db")).unwrap());
+        assert!(!migrate(&home, &home, &target, &base.join("legacy.db"), |_, _| {}).unwrap());
         assert_eq!(read_directory(&home).unwrap(), target);
         assert!(!home.join("index.db").exists());
         for (name, n) in [("index.db", 42), ("usage.db", 17), ("vectors.db", 17)] {
@@ -320,16 +408,56 @@ mod tests {
             );
         }
         assert_eq!(fs::read(target.join("config.json.bak")).unwrap(), original);
-        assert!(!migrate(&home, &target, &home, &target.join("vectors.db")).unwrap());
+        assert!(!migrate(&home, &target, &home, &target.join("vectors.db"), |_, _| {}).unwrap());
         assert_eq!(read_directory(&home).unwrap(), home);
         assert_eq!(fs::read(home.join("config.json")).unwrap(), original);
         fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
+    #[ignore = "shows a native progress window on an interactive Windows desktop"]
+    fn migration_dialog_smoke() {
+        let _sta = crate::platform::ComStaGuard::enter().unwrap();
+        let dialog = MigrationDialog::open(&std::env::temp_dir()).unwrap();
+        dialog.show("进度窗口测试 · index.db  50%", 50);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reports_partial_copy_before_check_and_cleanup() {
+        let (base, home, target) = fixture("progress");
+        Connection::open(home.join("index.db"))
+            .unwrap()
+            .execute_batch("INSERT INTO sample VALUES (zeroblob(4194304));")
+            .unwrap();
+        let mut stages = Vec::new();
+        migrate(
+            &home,
+            &home,
+            &target,
+            &base.join("legacy.db"),
+            |stage, n| {
+                stages.push((stage.to_owned(), n));
+            },
+        )
+        .unwrap();
+        let index: Vec<_> = stages
+            .iter()
+            .filter(|(s, _)| s.contains("index.db"))
+            .collect();
+        assert_eq!(index.first().unwrap().1, 0);
+        assert!(index.iter().any(|(_, n)| (1..100).contains(n)));
+        assert!(index.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert!(index.last().unwrap().0.contains("校验"));
+        assert_eq!(index.last().unwrap().1, 100);
+        assert!(stages.last().unwrap().0.contains("清理"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn migration_refuses_conflicts_and_rolls_back_invalid_database() {
         let (base, home, target) = fixture("conflict");
-        let run = || migrate(&home, &home, &target, &base.join("legacy.db"));
+        let run = || migrate(&home, &home, &target, &base.join("legacy.db"), |_, _| {});
         fs::write(target.join("usage.db"), b"keep").unwrap();
         assert!(run().is_err());
         assert_eq!(fs::read(target.join("usage.db")).unwrap(), b"keep");

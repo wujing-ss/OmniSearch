@@ -221,15 +221,15 @@ impl Updater {
         self.ready.is_some()
     }
 
-    pub fn status(&self) -> std::borrow::Cow<'_, str> {
+    pub fn status(&self) -> (&str, Option<u8>) {
         if let Some(job) = &self.job {
             match job.percent.load(Ordering::Relaxed) {
-                n @ 0..=99 => return format!("正在下载更新  {n}%").into(),
-                100 => return "正在校验更新…".into(),
+                n @ 0..=99 => return ("正在下载更新", Some(n)),
+                100 => return ("正在校验更新…", None),
                 _ => {}
             }
         }
-        self.status.as_str().into()
+        (&self.status, None)
     }
 
     pub fn reset(&mut self) {
@@ -377,6 +377,28 @@ mod tests {
                 .contains("SHA-256"));
             assert!(unpack(&asset, &bytes[1..]).is_err());
         }
+    }
+
+    #[test]
+    fn progress_bar_only_during_download() {
+        let percent = Arc::new(AtomicU8::new(u8::MAX));
+        let mut updater = Updater {
+            job: Some(Job {
+                task: std::thread::spawn(|| Ok(None)),
+                cancelled: Default::default(),
+                percent: percent.clone(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(updater.status().1, None);
+        for n in [0, 47, 99] {
+            percent.store(n, Ordering::Relaxed);
+            assert_eq!(updater.status().1, Some(n));
+        }
+        percent.store(100, Ordering::Relaxed);
+        assert_eq!(updater.status(), ("正在校验更新…", None));
+        updater.reset();
+        assert_eq!(updater.status(), ("", None));
     }
 
     #[test]

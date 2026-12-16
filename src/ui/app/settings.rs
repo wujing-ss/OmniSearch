@@ -708,11 +708,15 @@ impl OmniSearchApp {
             } else if ui.button("检查并下载更新").clicked() {
                 self.updater.check();
             }
-            ui.label(
-                RichText::new(self.updater.status())
-                    .size(12.5)
-                    .color(palette.text),
-            );
+            let (status, percent) = self.updater.status();
+            ui.label(RichText::new(status).size(12.5).color(palette.text));
+            if let Some(percent) = percent {
+                ui.add(
+                    egui::ProgressBar::new(f32::from(percent) / 100.0)
+                        .desired_width(150.0)
+                        .text(format!("{percent}%")),
+                );
+            }
         });
         if toggle(
             ui,
