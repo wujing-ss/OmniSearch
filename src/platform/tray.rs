@@ -3,8 +3,9 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -28,20 +29,53 @@ const ID_SETTINGS: usize = 1002;
 const ID_AUTOSTART: usize = 1003;
 const ID_QUIT: usize = 1004;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ToggleWindow,
     OpenSettings,
     ToggleAutostart(bool),
+    Quit,
 }
 
 #[derive(Default)]
-pub struct TrayHandle {
+struct TrayHandleInner {
     hwnd: AtomicIsize,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+#[derive(Clone, Default)]
+pub struct TrayHandle {
+    inner: Arc<TrayHandleInner>,
 }
 
 impl TrayHandle {
-    pub fn shutdown(&self) {
+    pub fn shutdown(&self) -> bool {
+        let raw = self.inner.hwnd.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let hwnd = raw as HWND;
+                delete_tray_icon(hwnd);
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        let handle = self.inner.thread.lock().ok().and_then(|mut g| g.take());
+        let Some(handle) = handle else {
+            return true;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            handle.join().is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for TrayHandleInner {
+    fn drop(&mut self) {
         let raw = self.hwnd.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
@@ -50,12 +84,6 @@ impl TrayHandle {
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
             }
         }
-    }
-}
-
-impl Drop for TrayHandle {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 
@@ -112,7 +140,7 @@ pub fn start_system_tray(
     });
     let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
 
-    thread::spawn(move || unsafe {
+    let thread = thread::spawn(move || unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = w!("OmniSearchTrayClass");
 
@@ -162,7 +190,10 @@ pub fn start_system_tray(
 
     let raw_hwnd = hwnd_rx.recv().unwrap_or(0);
     TrayHandle {
-        hwnd: AtomicIsize::new(raw_hwnd),
+        inner: Arc::new(TrayHandleInner {
+            hwnd: AtomicIsize::new(raw_hwnd),
+            thread: Mutex::new(Some(thread)),
+        }),
     }
 }
 
@@ -227,9 +258,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
                 true
             }
             ID_QUIT => {
-                delete_tray_icon(hwnd);
-                destroy_hicon(ctx);
-                std::process::exit(0);
+                // Delegate exit to the unified application lifecycle so background
+                // indexing, subprocesses, and databases shut down cleanly before exit.
+                let _ = ctx.tx.send(TrayCommand::Quit);
+                true
             }
             _ => false,
         };

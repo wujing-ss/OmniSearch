@@ -4,7 +4,13 @@ use crate::engine::query_parser::{
     deactivate_image_query, parse_mode, query_mode, should_suggest_apps,
 };
 use crate::engine::search_session::SearchSession;
+use crate::lifecycle::{
+    resolve_shutdown_outcome, spawn_shutdown_task, AppLifecycle, LifecycleResolution,
+    ShutdownJobOutcome, ShutdownKind, ShutdownRejection, ShutdownRequest, SingleInstanceSlot,
+};
 use crate::model::{QueryIntent, SearchEvent, UnifiedHit};
+use crate::platform::hotkey::HotkeyHandle;
+use crate::platform::renderer::BackgroundTick;
 use crate::platform::shell_icon::icon_key_for_hit;
 use crate::platform::tray::{TrayCommand, TrayHandle};
 use crate::platform::{actions, autostart, window as platform_window};
@@ -14,6 +20,7 @@ use crate::ui::theme::*;
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shadow, TextFormat, Vec2,
 };
+use std::collections::VecDeque;
 
 mod events;
 mod results;
@@ -32,24 +39,29 @@ pub use state::{BAR_WIDTH, COMPACT_HEIGHT, EXPANDED_HEIGHT, PREVIEW_BAR_WIDTH};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct OmniSearchApp {
     latency: SearchLatency,
     config: AppConfig,
-    coordinator: Coordinator,
+    coordinator: Arc<Coordinator>,
+    search_tx: Sender<SearchEvent>,
     search_rx: Receiver<SearchEvent>,
     hotkey_rx: Receiver<()>,
     tray_rx: Receiver<TrayCommand>,
+    pending_tray: VecDeque<TrayCommand>,
+    hotkey_handle: HotkeyHandle,
     tray_handle: TrayHandle,
+    instance_slot: SingleInstanceSlot,
     app_hwnd: Arc<AtomicIsize>,
     is_visible_shared: Arc<AtomicBool>,
-    quitting: bool,
+    ctx: egui::Context,
+    lifecycle: AppLifecycle,
+    shutdown_job: Option<std::thread::JoinHandle<ShutdownJobOutcome>>,
     autostart_enabled: bool,
     updater: crate::update::Updater,
-    install_after: Option<Instant>,
 
     tools: shortcuts::Tools,
     filter_override: QueryIntent,
@@ -82,11 +94,14 @@ impl OmniSearchApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: AppConfig,
-        coordinator: Coordinator,
+        coordinator: Arc<Coordinator>,
+        search_tx: Sender<SearchEvent>,
         search_rx: Receiver<SearchEvent>,
         hotkey_rx: Receiver<()>,
         tray_rx: Receiver<TrayCommand>,
+        hotkey_handle: HotkeyHandle,
         tray_handle: TrayHandle,
+        instance_slot: SingleInstanceSlot,
         app_hwnd: Arc<AtomicIsize>,
         is_visible_shared: Arc<AtomicBool>,
         start_hidden: bool,
@@ -97,24 +112,26 @@ impl OmniSearchApp {
         let last_saved_pos = config.window_pos;
         let mut apps = crate::engine::apps::Catalog::default();
         apps.refresh(&ctx, &config);
-        coordinator
-            .clip()
-            .configure(&config, coordinator.index_db_path(), &ctx);
         Self {
             latency: Default::default(),
             apps,
             appearance: settings::Appearance::new(config.glow_color),
             config,
             coordinator,
+            search_tx,
             search_rx,
             hotkey_rx,
             tray_rx,
+            pending_tray: VecDeque::new(),
+            hotkey_handle,
             tray_handle,
+            instance_slot,
             app_hwnd,
             is_visible_shared,
-            quitting: false,
+            ctx: ctx.clone(),
+            lifecycle: AppLifecycle::default(),
+            shutdown_job: None,
             updater: Default::default(),
-            install_after: None,
             autostart_enabled: autostart::is_autostart_enabled(),
             tools: Default::default(),
             filter_override: QueryIntent::Blended,
@@ -144,33 +161,193 @@ impl OmniSearchApp {
         }
     }
 
-    pub(crate) fn poll_updates(&mut self) -> Option<Instant> {
-        let next = self.updater.poll(self.config.auto_update);
-        if !self.config.auto_update || self.window.window_visible || !self.updater.ready() {
-            self.install_after = None;
-            return next;
-        }
-        let now = Instant::now();
-        let deadline = *self
-            .install_after
-            .get_or_insert(now + Duration::from_secs(5));
-        if deadline > now {
-            return Some(deadline);
-        }
-        if self.image_search.installing() {
-            self.install_after = Some(now + Duration::from_secs(10));
-            return self.install_after;
-        }
-        self.install_update();
-        self.install_after = None;
-        self.updater.poll(self.config.auto_update)
+    pub(crate) fn on_first_frame_presented(&mut self) {
+        crate::update::finish_restart();
     }
 
-    fn install_update(&mut self) {
-        if self.updater.install(!self.window.window_visible) {
-            self.tray_handle.shutdown();
-            std::process::exit(0);
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.lifecycle.is_busy()
+    }
+
+    pub(crate) fn plugins_busy(&mut self) -> bool {
+        self.image_search.installing()
+    }
+
+    pub(crate) fn request_shutdown(&mut self, request: ShutdownRequest) -> bool {
+        let plugins_busy = self.plugins_busy();
+        let kind = match self.lifecycle.begin(&request, plugins_busy) {
+            Ok(kind) => kind,
+            Err(ShutdownRejection::AlreadyInProgress(_)) => return false,
+            Err(ShutdownRejection::PluginsBusyWait) => return false,
+            Err(ShutdownRejection::PluginsBusyBlocked(msg)) => {
+                self.set_toast(msg);
+                if !self.window.window_visible {
+                    crate::storage::notice(msg);
+                }
+                return false;
+            }
+        };
+
+        let update_package = match &request {
+            ShutdownRequest::RestartForUpdate { .. } => {
+                let Some(pkg) = self.updater.take_ready_for_install() else {
+                    self.lifecycle.abort_to_running();
+                    return false;
+                };
+                Some(pkg)
+            }
+            _ => None,
+        };
+
+        if self.show_settings {
+            self.save_glow_color();
         }
+        self.updater.cancel_active_job();
+        self.tools.health_job.take();
+        self.preview_cache.clear();
+        self.set_toast(match kind {
+            ShutdownKind::Exit => "正在安全保存索引并退出…",
+            ShutdownKind::StorageMigration => "正在停止索引并准备迁移数据目录…",
+            ShutdownKind::UpdateInstall => "正在停止索引并安装更新…",
+        });
+
+        let ctx = self.ctx.clone();
+        self.shutdown_job = Some(spawn_shutdown_task(
+            request,
+            update_package,
+            Arc::clone(&self.coordinator),
+            self.hotkey_handle.clone(),
+            self.tray_handle.clone(),
+            self.instance_slot.clone(),
+            move || ctx.request_repaint(),
+        ));
+        true
+    }
+
+    fn reopen_engines(&mut self) -> anyhow::Result<()> {
+        let coordinator = crate::build_coordinator(
+            &self.config,
+            self.search_tx.clone(),
+            &self.ctx,
+            &self.is_visible_shared,
+        )?;
+        self.coordinator = coordinator;
+        self.root_counts_revision = None;
+        Ok(())
+    }
+
+    fn poll_tray_quit_in_background(&mut self) {
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            if cmd == TrayCommand::Quit {
+                self.request_shutdown(ShutdownRequest::Exit);
+            } else {
+                self.pending_tray.push_back(cmd);
+            }
+        }
+    }
+
+    fn poll_shutdown_job(&mut self) -> BackgroundTick {
+        let finished = self
+            .shutdown_job
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished());
+        if !finished {
+            return BackgroundTick {
+                next_wake: self
+                    .shutdown_job
+                    .as_ref()
+                    .map(|_| Instant::now() + Duration::from_millis(50)),
+                exit_event_loop: self.lifecycle.is_exiting(),
+            };
+        }
+
+        let outcome = self.shutdown_job.take().unwrap().join();
+        let instance_slot = self.instance_slot.clone();
+        let hotkey_handle = self.hotkey_handle.clone();
+        let tray_handle = self.tray_handle.clone();
+        match resolve_shutdown_outcome(
+            outcome,
+            &instance_slot,
+            || {
+                let _ = hotkey_handle.shutdown();
+                let _ = tray_handle.shutdown();
+            },
+            || self.reopen_engines(),
+        ) {
+            LifecycleResolution::ExitEventLoop => {
+                self.lifecycle.mark_ready_to_exit();
+                BackgroundTick {
+                    next_wake: None,
+                    exit_event_loop: true,
+                }
+            }
+            LifecycleResolution::Recovered { kind, message } => {
+                self.lifecycle.abort_to_running();
+                if kind == ShutdownKind::UpdateInstall {
+                    self.updater.record_install_failure(&message);
+                }
+                self.set_toast(message.clone());
+                if !self.window.window_visible {
+                    crate::storage::notice(&message);
+                }
+                BackgroundTick {
+                    next_wake: None,
+                    exit_event_loop: false,
+                }
+            }
+            LifecycleResolution::FatalExit { kind, message } => {
+                if kind == ShutdownKind::UpdateInstall {
+                    self.updater.record_install_failure(&message);
+                }
+                crate::storage::notice(&message);
+                self.lifecycle.mark_ready_to_exit();
+                BackgroundTick {
+                    next_wake: None,
+                    exit_event_loop: true,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn tick_background(&mut self) -> BackgroundTick {
+        self.poll_tray_quit_in_background();
+        if self.shutdown_job.is_some() || self.lifecycle.is_exiting() {
+            return self.poll_shutdown_job();
+        }
+        let next_wake = self.poll_updates();
+        if self.shutdown_job.is_some() {
+            return self.poll_shutdown_job();
+        }
+        BackgroundTick {
+            next_wake,
+            exit_event_loop: self.lifecycle.is_exiting(),
+        }
+    }
+
+    pub(crate) fn poll_updates(&mut self) -> Option<Instant> {
+        let plugins_busy = self.image_search.installing();
+        let output = self.updater.tick(crate::update::UpdateContext {
+            now: Instant::now(),
+            auto_update: self.config.auto_update,
+            window_visible: self.window.window_visible,
+            plugins_busy,
+            lifecycle_busy: self.lifecycle.is_busy(),
+        });
+        if let Some(req) = output.install_request {
+            self.request_shutdown(ShutdownRequest::RestartForUpdate {
+                hidden: req.hidden,
+                automatic: req.automatic,
+            });
+            return None;
+        }
+        output.next_wake
+    }
+
+    fn install_update_manual(&mut self) {
+        self.request_shutdown(ShutdownRequest::RestartForUpdate {
+            hidden: !self.window.window_visible,
+            automatic: false,
+        });
     }
 
     fn render(&mut self, ctx: &egui::Context) {
@@ -263,7 +440,7 @@ impl OmniSearchApp {
 
         self.persist_window_position_if_moved(ctx);
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.lifecycle.is_exiting() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_window(ctx);
         }
@@ -317,7 +494,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (tx, rx) = channel();
         let fts = FtsIndexEngine::open(&db, TwoCharStrategy::BigramIndex, None, false).unwrap();
-        let coordinator = Coordinator::new(index, fts, tx, ctx.clone());
+        let coordinator = Arc::new(Coordinator::new(index, fts, tx.clone(), ctx.clone()));
         let config = AppConfig {
             pinned: true,
             ..Default::default()
@@ -325,10 +502,13 @@ mod tests {
         let app = OmniSearchApp::new(
             config,
             coordinator,
+            tx,
             rx,
             channel().1,
             channel().1,
+            HotkeyHandle::default(),
             TrayHandle::default(),
+            SingleInstanceSlot::default(),
             Arc::default(),
             Arc::new(AtomicBool::new(true)),
             false,
@@ -707,7 +887,7 @@ mod tests {
         assert!(!app.coordinator.clip().query(0, &app.parsed_query()));
         drop(c);
         drop(app);
-        let _ = std::fs::remove_file(db.with_extension("test-vectors.db"));
+        let _ = std::fs::remove_file(db.with_file_name("vectors.db"));
         let _ = std::fs::remove_file(db);
     }
 
@@ -804,5 +984,127 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn hidden_tray_quit_exits_cleanly_deduplicates_and_releases_lock() {
+        use std::sync::mpsc::channel;
+        let dir = std::env::temp_dir().join(format!(
+            "omni-app-quit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let mutex_name = format!(
+            "Local\\OmniSearch_AppQuit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let guard = crate::lifecycle::SingleInstanceGuard::acquire_named(&mutex_name).unwrap();
+        let slot = SingleInstanceSlot::with_name(guard, mutex_name.clone());
+
+        let ctx = egui::Context::default();
+        let (search_tx, search_rx) = channel();
+        let (tray_tx, tray_rx) = channel();
+        let fts = crate::engine::fts_index::FtsIndexEngine::open(
+            &db,
+            crate::engine::fts_index::TwoCharStrategy::BigramIndex,
+            None,
+            true,
+        )
+        .unwrap();
+        let index = crate::engine::local_index::LocalIndexEngine::new_empty();
+        let coordinator = Arc::new(Coordinator::new(index, fts, search_tx.clone(), ctx.clone()));
+
+        let mut app = OmniSearchApp::new(
+            AppConfig::default(),
+            coordinator,
+            search_tx,
+            search_rx,
+            channel().1,
+            tray_rx,
+            HotkeyHandle::default(),
+            TrayHandle::default(),
+            slot.clone(),
+            Arc::default(),
+            Arc::new(AtomicBool::new(false)),
+            true,
+            ctx.clone(),
+        );
+
+        // CloseRequested while running hides to tray instead of exiting.
+        app.window.window_visible = true;
+        let close_input = egui::RawInput {
+            viewports: [(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    events: vec![egui::ViewportEvent::Close],
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let out = ctx.run(close_input, |ctx| app.update(ctx));
+        assert!(!app.window.window_visible);
+        assert!(!app.lifecycle.is_busy());
+        assert!(out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::CancelClose)));
+
+        // Send duplicate TrayCommand::Quit while hidden -> only one shutdown runs.
+        tray_tx.send(TrayCommand::Quit).unwrap();
+        tray_tx.send(TrayCommand::Quit).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            let tick = app.tick_background();
+            if tick.exit_event_loop {
+                exited = true;
+                break;
+            }
+            // Concurrent migration request while shutting down is rejected.
+            assert!(!app.request_shutdown(ShutdownRequest::RestartForStorage {
+                target: dir.join("other"),
+            }));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            exited,
+            "background tray quit must complete and exit event loop"
+        );
+        assert!(
+            !slot.is_held(),
+            "single-instance lock must be released after clean shutdown"
+        );
+        // Verify another instance can acquire the mutex immediately.
+        let next = crate::lifecycle::SingleInstanceGuard::acquire_named(&mutex_name);
+        assert!(next.is_some());
+        drop(next);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_child_spawn_failure_removes_request_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let missing_exe = dir.path().join("missing-omnisearch.exe");
+        assert!(
+            crate::storage::launch_storage_migration_with(dir.path(), &target, &missing_exe)
+                .is_err()
+        );
+        assert!(!dir.path().join("move-data.json").exists());
     }
 }

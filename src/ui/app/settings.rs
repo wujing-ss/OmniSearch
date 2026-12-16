@@ -2,6 +2,8 @@ use super::*;
 use egui::{Stroke, Ui};
 mod appearance;
 mod plugins;
+mod storage;
+mod updates;
 pub(super) use appearance::Appearance;
 pub(super) use plugins::ImageSearchPlugin;
 
@@ -217,11 +219,12 @@ impl OmniSearchApp {
                 footer.right_top() - vec2(0., 8.),
             ),
         );
+        let shutting_down = self.is_shutting_down();
         let reload = egui::ScrollArea::vertical()
             .id_salt(("settings", self.settings_page as usize))
             .show(&mut inner, |ui| {
                 ui.set_min_width(ui.available_width());
-                match self.settings_page {
+                ui.add_enabled_ui(!shutting_down, |ui| match self.settings_page {
                     Page::Roots => self.roots(ui),
                     Page::Formats => self.formats(ui),
                     Page::Plugins => self.plugins(ui),
@@ -236,14 +239,15 @@ impl OmniSearchApp {
                     Page::General => self.general(ui),
                     Page::Launchers => self.launchers(ui),
                     Page::Health => self.health(ui),
-                }
+                })
+                .inner
             })
             .inner;
         // A drag can generate many frames. Commit once on release, without rebuilding the index.
         if !ui.input(|i| i.pointer.primary_down()) {
             self.save_glow_color();
         }
-        if reload {
+        if reload && !shutting_down {
             self.root_counts_revision = None;
             if let Err(e) = self.config.save() {
                 self.set_toast(format!("保存配置失败：{e}"));
@@ -611,43 +615,47 @@ impl OmniSearchApp {
 
     fn data_directory(&mut self, ui: &mut Ui) {
         let dir = crate::storage::directory();
-        ui.label(RichText::new("数据目录").font(bold(14.)).color(INK));
-        ui.add(egui::Label::new(dir.display().to_string()).truncate());
-        ui.label(
-            RichText::new("存放索引、配置、使用记录和图片向量库。更改后将重启并迁移现有数据。")
-                .size(12.)
-                .color(MUTED),
-        );
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("定位索引数据库").clicked() {
+        let default = crate::storage::default_dir();
+        let shutting_down = self.is_shutting_down();
+        let plugins_busy = self.plugins_busy();
+        let Some(action) = storage::show(
+            ui,
+            &dir,
+            &default,
+            !shutting_down && !plugins_busy,
+            plugins_busy,
+        ) else {
+            return;
+        };
+        match action {
+            storage::StorageAction::RevealIndexDb => {
                 if let Err(e) = actions::reveal_in_explorer(self.coordinator.index_db_path()) {
                     self.set_toast(format!("定位失败：{e}"));
                 }
             }
-            let owner = self.ensure_hwnd();
-            let choice = if ui.button("选择新目录…").clicked() {
-                actions::pick_directory(owner)
-            } else if dir != crate::storage::default_dir() && ui.button("迁回默认目录").clicked()
-            {
-                Ok(Some(crate::storage::default_dir()))
-            } else {
-                return;
-            };
-            let result = choice.and_then(|choice| {
-                let Some(target) = choice else {
-                    return Ok(false);
-                };
-                crate::storage::restart_to_move(owner, &target, &self.config)
-            });
-            match result {
-                Ok(true) => {
-                    self.tray_handle.shutdown();
-                    std::process::exit(0);
+            storage::StorageAction::PickNewDirectory => {
+                let owner = self.ensure_hwnd();
+                match actions::pick_directory(owner) {
+                    Ok(Some(target)) => self.begin_storage_migration(owner, target),
+                    Ok(None) => {}
+                    Err(err) => self.set_toast(format!("无法迁移：{err}")),
                 }
-                Err(err) => self.set_toast(format!("无法迁移：{err}")),
-                Ok(false) => {}
             }
-        });
+            storage::StorageAction::ReturnToDefault => {
+                let owner = self.ensure_hwnd();
+                self.begin_storage_migration(owner, default);
+            }
+        }
+    }
+
+    fn begin_storage_migration(&mut self, owner: isize, target: PathBuf) {
+        match crate::storage::prepare_move_request(owner, &target, &self.config) {
+            Ok(true) => {
+                self.request_shutdown(ShutdownRequest::RestartForStorage { target });
+            }
+            Ok(false) => {}
+            Err(err) => self.set_toast(format!("无法迁移：{err}")),
+        }
     }
 
     fn general(&mut self, ui: &mut Ui) -> bool {
@@ -671,53 +679,34 @@ impl OmniSearchApp {
                 }
             }
         }
-        if toggle(
+        let plugins_busy = self.plugins_busy();
+        let shutting_down = self.is_shutting_down();
+        let phase = self.updater.phase();
+        if let Some(action) = updates::show(
             ui,
             palette,
-            "自动更新",
-            "启动时及每 24 小时检查，收起后安装",
             &mut self.config.auto_update,
+            &phase,
+            plugins_busy,
+            shutting_down,
         ) {
-            if let Err(e) = self.config.save() {
-                self.config.auto_update = !self.config.auto_update;
-                self.set_toast(format!("保存设置失败：{e}"));
-            } else {
-                self.updater.reset();
+            match action {
+                updates::UpdateAction::ToggleAutoUpdate(next) => {
+                    if let Err(e) = self.config.save() {
+                        self.config.auto_update = !next;
+                        self.set_toast(format!("保存设置失败：{e}"));
+                    } else {
+                        self.updater.set_auto_update(next, Instant::now());
+                    }
+                }
+                updates::UpdateAction::CheckNow => {
+                    self.updater.check_manual(Instant::now());
+                }
+                updates::UpdateAction::InstallNow => {
+                    self.install_update_manual();
+                }
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("当前版本 v{}", crate::update::VERSION))
-                    .size(12.5)
-                    .color(MUTED),
-            );
-            if self.updater.ready() {
-                let busy = self.image_search.installing();
-                if ui
-                    .add_enabled(!busy, egui::Button::new("立即安装并重启"))
-                    .clicked()
-                {
-                    self.install_update();
-                }
-                if busy {
-                    ui.label("请等待插件操作完成");
-                }
-            } else if self.updater.busy() {
-                ui.spinner();
-                ui.ctx().request_repaint_after(Duration::from_millis(500));
-            } else if ui.button("检查并下载更新").clicked() {
-                self.updater.check();
-            }
-            let (status, percent) = self.updater.status();
-            ui.label(RichText::new(status).size(12.5).color(palette.text));
-            if let Some(percent) = percent {
-                ui.add(
-                    egui::ProgressBar::new(f32::from(percent) / 100.0)
-                        .desired_width(150.0)
-                        .text(format!("{percent}%")),
-                );
-            }
-        });
         if toggle(
             ui,
             palette,
@@ -780,16 +769,15 @@ impl OmniSearchApp {
             .clicked();
         ui.add_space(10.);
         if ui
-            .add(
+            .add_enabled(
+                !self.is_shutting_down(),
                 egui::Button::new(RichText::new("退出 OmniSearch").color(DANGER))
                     .rounding(15.)
                     .fill(palette.surface),
             )
             .clicked()
         {
-            self.quitting = true;
-            self.tray_handle.shutdown();
-            std::process::exit(0);
+            self.request_shutdown(ShutdownRequest::Exit);
         }
         reload
     }

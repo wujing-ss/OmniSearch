@@ -45,6 +45,9 @@ pub struct LocalIndexEngine {
     content_types: Arc<RwLock<ContentFileTypes>>,
     on_change: Option<super::IndexChanged>,
     watcher: Mutex<Option<WatchHandle>>,
+    scanner_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    watcher_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    shutdown: AtomicBool,
     pub(super) watch_error: Mutex<Option<String>>,
     reload_lock: Mutex<()>,
 }
@@ -70,6 +73,9 @@ impl LocalIndexEngine {
             content_types: Arc::new(RwLock::new(content_types.clone())),
             on_change,
             watcher: Mutex::new(None),
+            scanner_threads: Mutex::new(Vec::new()),
+            watcher_threads: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(false),
             watch_error: Mutex::default(),
             reload_lock: Mutex::default(),
         });
@@ -92,6 +98,9 @@ impl LocalIndexEngine {
             content_types: Arc::new(RwLock::new(ContentFileTypes::default())),
             on_change: None,
             watcher: Mutex::new(None),
+            scanner_threads: Mutex::new(Vec::new()),
+            watcher_threads: Mutex::new(Vec::new()),
+            shutdown: AtomicBool::new(false),
             watch_error: Mutex::default(),
             reload_lock: Mutex::default(),
         })
@@ -129,7 +138,73 @@ impl LocalIndexEngine {
         content_types: ContentFileTypes,
     ) {
         let _guard = self.reload_lock.lock().unwrap();
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         self.restart(roots, exclude_dirs, content_types);
+    }
+
+    pub fn shutdown_until(&self, deadline: Instant) -> bool {
+        self.shutdown.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.is_scanning.store(false, Ordering::Release);
+
+        // Acquire reload_lock within the shared deadline so an active reload cannot stall shutdown.
+        let mut _reload_guard = None;
+        loop {
+            match self.reload_lock.try_lock() {
+                Ok(g) => {
+                    _reload_guard = Some(g);
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => break,
+            }
+        }
+        if let Ok(mut w) = self.watcher.lock() {
+            w.take();
+        }
+
+        let join_until = |handle: thread::JoinHandle<()>| -> bool {
+            while !handle.is_finished() {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            handle.join().is_ok()
+        };
+
+        let mut all_stopped = _reload_guard.is_some();
+        let watchers = self
+            .watcher_threads
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        let scanners = self
+            .scanner_threads
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        for handle in watchers.into_iter().chain(scanners) {
+            all_stopped &= join_until(handle);
+        }
+        all_stopped
     }
     fn restart(
         self: &Arc<Self>,
@@ -187,7 +262,7 @@ impl LocalIndexEngine {
         let revision = self.revision.clone();
         let usage = self.usage.snapshot();
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             crate::platform::window::set_current_thread_below_normal_priority();
             let _exclusive = scan_lock.lock().unwrap();
             let current = || generation.load(Ordering::Acquire) == gen;
@@ -359,6 +434,9 @@ impl LocalIndexEngine {
             is_scanning.store(false, Ordering::Release);
             notify_change(&revision, on_change.as_ref());
         });
+        let mut threads = self.scanner_threads.lock().unwrap();
+        threads.retain(|h| !h.is_finished());
+        threads.push(handle);
     }
 
     fn start_watcher(
@@ -386,7 +464,7 @@ impl LocalIndexEngine {
         let scanning = self.is_scanning.clone();
         let on_change = self.on_change.clone();
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             // Only retry this generation. A settings change cancels stale recovery.
             let recover = |message: String, delay: u64| {
                 if let Some(engine) = weak.upgrade() {
@@ -407,7 +485,9 @@ impl LocalIndexEngine {
                     });
                     if let Some(engine) = weak.upgrade() {
                         let _guard = engine.reload_lock.lock().unwrap();
-                        if engine.generation.load(Ordering::Acquire) == gen {
+                        if !engine.shutdown.load(Ordering::Acquire)
+                            && engine.generation.load(Ordering::Acquire) == gen
+                        {
                             let types = engine.content_types.read().unwrap().clone();
                             engine.restart(roots, excluded, types);
                         }
@@ -522,6 +602,9 @@ impl LocalIndexEngine {
                 }
             }
         });
+        let mut threads = self.watcher_threads.lock().unwrap();
+        threads.retain(|h| !h.is_finished());
+        threads.push(handle);
     }
 
     #[cfg(test)]

@@ -1,10 +1,132 @@
 use anyhow::{Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(lp_job_attributes: *const std::ffi::c_void, lp_name: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        h_job: HANDLE,
+        job_object_information_class: u32,
+        lp_job_object_information: *const std::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> BOOL;
+    fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
+    fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> BOOL;
+}
+
+struct ChildTree {
+    child: Child,
+    job: HANDLE,
+}
+
+// SAFETY: Exclusive access is serialized by Mutex and Win32 job/process handles are process-wide.
+unsafe impl Send for ChildTree {}
+
+impl ChildTree {
+    fn new(child: Child) -> Self {
+        let job = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() {
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+                    CloseHandle(job);
+                    std::ptr::null_mut()
+                } else {
+                    job
+                }
+            } else {
+                std::ptr::null_mut()
+            }
+        };
+        Self { child, job }
+    }
+
+    fn kill_tree(&mut self) {
+        if !self.job.is_null() {
+            unsafe {
+                TerminateJobObject(self.job, 1);
+            }
+        }
+        let _ = self.child.kill();
+    }
+
+    fn kill_and_reap(mut self) {
+        self.kill_tree();
+        let _ = self.child.wait();
+        if !self.job.is_null() {
+            unsafe {
+                CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for ChildTree {
+    fn drop(&mut self) {
+        self.kill_tree();
+        let _ = self.child.wait();
+        if !self.job.is_null() {
+            unsafe {
+                CloseHandle(self.job);
+            }
+            self.job = std::ptr::null_mut();
+        }
+    }
+}
 
 /// `CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS`
 pub const HIDDEN_BELOW_NORMAL_FLAGS: u32 = 0x0800_0000 | 0x0000_4000;
@@ -28,10 +150,28 @@ impl Default for ProcessConfig {
     }
 }
 
+/// Cloneable handle that can forcefully terminate a running `JsonLineProcess`
+/// (including grandchild processes via Windows Job Object) from another thread.
+#[derive(Clone, Default)]
+pub struct ProcessKillHandle {
+    tree: Arc<Mutex<Option<ChildTree>>>,
+}
+
+impl ProcessKillHandle {
+    pub fn kill(&self) {
+        if let Ok(mut guard) = self.tree.lock() {
+            if let Some(tree) = guard.as_mut() {
+                tree.kill_tree();
+            }
+        }
+    }
+}
+
 /// Manages a long-lived worker subprocess communicating via UTF-8 JSON lines
-/// over stdin/stdout, guaranteeing process termination and wait on `Drop`.
+/// over stdin/stdout, guaranteeing full process-tree termination and wait on `Drop`.
 pub struct JsonLineProcess {
-    child: Child,
+    tree: Arc<Mutex<Option<ChildTree>>>,
+    stdin: Option<ChildStdin>,
     replies: mpsc::Receiver<String>,
 }
 
@@ -44,7 +184,9 @@ impl JsonLineProcess {
             .creation_flags(cfg.creation_flags)
             .spawn()?;
 
+        let stdin = child.stdin.take();
         let stdout = child.stdout.take().context("子进程标准输出管道不可用")?;
+        let tree = ChildTree::new(child);
 
         let replies = if cfg.bounded_queue {
             let (tx, rx) = mpsc::sync_channel(1);
@@ -60,15 +202,21 @@ impl JsonLineProcess {
             rx
         };
 
-        Ok(Self { child, replies })
+        Ok(Self {
+            tree: Arc::new(Mutex::new(Some(tree))),
+            stdin,
+            replies,
+        })
+    }
+
+    pub fn kill_handle(&self) -> ProcessKillHandle {
+        ProcessKillHandle {
+            tree: Arc::clone(&self.tree),
+        }
     }
 
     pub fn send_line(&mut self, line: &str) -> Result<()> {
-        let stdin = self
-            .child
-            .stdin
-            .as_mut()
-            .context("子进程标准输入管道已关闭")?;
+        let stdin = self.stdin.as_mut().context("子进程标准输入管道已关闭")?;
         writeln!(stdin, "{line}")?;
         stdin.flush()?;
         Ok(())
@@ -126,8 +274,12 @@ fn spawn_stdout_reader(
 
 impl Drop for JsonLineProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stdin.take();
+        if let Ok(mut guard) = self.tree.lock() {
+            if let Some(tree) = guard.take() {
+                tree.kill_and_reap();
+            }
+        }
     }
 }
 
@@ -159,9 +311,18 @@ mod tests {
         // 3. Long-running child is forcefully terminated and reaped on Drop.
         let mut sleep_cmd = Command::new("cmd.exe");
         sleep_cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
-        let mut proc = JsonLineProcess::spawn(sleep_cmd, ProcessConfig::default()).unwrap();
-        let pid = proc.child.id();
-        assert!(proc.child.try_wait().unwrap().is_none());
+        let proc = JsonLineProcess::spawn(sleep_cmd, ProcessConfig::default()).unwrap();
+        let pid = proc.tree.lock().unwrap().as_ref().unwrap().child.id();
+        assert!(proc
+            .tree
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .child
+            .try_wait()
+            .unwrap()
+            .is_none());
         drop(proc);
 
         // Verify the OS process no longer exists after Drop.
@@ -175,5 +336,22 @@ mod tests {
             !text.contains(&pid.to_string()),
             "child PID {pid} should be terminated on Drop, tasklist output: {text}"
         );
+
+        // 4. Cross-thread kill_handle immediately unblocks recv_line and reaps child.
+        let mut slow_cmd = Command::new("cmd.exe");
+        slow_cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        let proc = JsonLineProcess::spawn(slow_cmd, ProcessConfig::default()).unwrap();
+        let kill_handle = proc.kill_handle();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            kill_handle.kill();
+        });
+        let started = std::time::Instant::now();
+        let err = proc
+            .recv_line(Duration::from_secs(10), "timed out")
+            .unwrap_err();
+        killer.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(err.to_string().contains("异常退出"), "unexpected: {err}");
     }
 }

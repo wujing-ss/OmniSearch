@@ -4,7 +4,9 @@ use crate::model::{QueryIntent, UnifiedHit, UnifiedQuery};
 use crate::plugins::downloader::DownloadStep;
 use crate::plugins::installer::{install_with_steps, is_installed, plugin_data_dir};
 use crate::plugins::lifecycle::{LifecycleEvent, PluginState};
-use crate::plugins::process::{JsonLineProcess, ProcessConfig, HIDDEN_BELOW_NORMAL_FLAGS};
+use crate::plugins::process::{
+    JsonLineProcess, ProcessConfig, ProcessKillHandle, HIDDEN_BELOW_NORMAL_FLAGS,
+};
 use crate::plugins::status::StatusTracker;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -15,7 +17,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const RELATIVE_DIR: &str = "OmniSearch/clip/b16-v1";
+const RELATIVE_DIR: &str = crate::storage::CLIP_PLUGIN_RELATIVE_DIR;
 const REQUIRED_FILES: &[&str] = &[
     "ready",
     "runtime/Scripts/python.exe",
@@ -118,6 +120,10 @@ impl Session {
         Ok(Self { proc })
     }
 
+    fn kill_handle(&self) -> ProcessKillHandle {
+        self.proc.kill_handle()
+    }
+
     fn send(&mut self, value: &Value) -> Result<Status> {
         let data = self.proc.request_line(
             &value.to_string(),
@@ -136,9 +142,11 @@ type Reply = (u64, Vec<UnifiedHit>, Option<String>);
 
 struct Handle {
     lifecycle: StatusTracker,
-    tx: mpsc::Sender<CommandMsg>,
+    tx: Option<mpsc::Sender<CommandMsg>>,
     rx: mpsc::Receiver<Reply>,
     status: Arc<Mutex<Status>>,
+    active_kill: Arc<Mutex<Option<ProcessKillHandle>>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Handle {
@@ -148,10 +156,36 @@ impl Handle {
         lifecycle.apply(LifecycleEvent::Enable);
         Self {
             lifecycle,
-            tx,
+            tx: Some(tx),
             rx,
             status: Default::default(),
+            active_kill: Arc::default(),
+            worker: None,
         }
+    }
+
+    fn stop_and_join_until(&mut self, deadline: std::time::Instant) -> bool {
+        self.tx.take();
+        if let Ok(guard) = self.active_kill.lock() {
+            if let Some(kill) = guard.as_ref() {
+                kill.kill();
+            }
+        }
+        let Some(handle) = self.worker.take() else {
+            return true;
+        };
+        while !handle.is_finished() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10)),
+            );
+        }
+        handle.join().is_ok()
     }
 }
 
@@ -164,30 +198,34 @@ pub struct Service {
 impl Service {
     pub fn configure(&self, cfg: &AppConfig, db: &Path, ctx: &egui::Context) {
         let mut handle = self.handle.lock().unwrap();
-        *handle = None;
+        if let Some(mut old) = handle.take() {
+            old.tx.take();
+            if let Ok(guard) = old.active_kill.lock() {
+                if let Some(kill) = guard.as_ref() {
+                    kill.kill();
+                }
+            }
+        }
         let t = &cfg.content_types;
         let installed = ready();
         let enabled = t.ocr && cfg.clip_enabled;
         if !enabled || t.ocr_dirs.is_empty() || !installed {
             return;
         }
-        #[cfg(test)]
-        let cache = db.with_extension("test-vectors.db");
-        #[cfg(not(test))]
-        let cache = crate::storage::vectors();
+        let cache = crate::storage::vectors_for_db(db);
         let options =
             json!({"db":db,"roots":cfg.index_roots,"dirs":t.ocr_dirs,"exclude":cfg.exclude_dirs});
         let (tx, commands) = mpsc::channel();
         let (replies, rx) = mpsc::channel();
         // Retiring workers only update the tracker of their own handle.
-        let next = Handle::new(tx, rx);
+        let mut next = Handle::new(tx, rx);
         let status = next.status.clone();
         let lifecycle = next.lifecycle.clone();
-        *handle = Some(next);
+        let active_kill = next.active_kill.clone();
         let ctx = ctx.clone();
         let revision = self.revision.clone();
 
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             crate::platform::window::set_current_thread_below_normal_priority();
             let mut session: Option<Session> = None;
             let mut sync = true;
@@ -198,6 +236,8 @@ impl Service {
                     match commands.try_recv() {
                         Ok(m) => Some(m),
                         Err(mpsc::TryRecvError::Disconnected) => {
+                            *active_kill.lock().unwrap() = None;
+                            drop(session.take());
                             lifecycle.apply(LifecycleEvent::Disable);
                             return;
                         }
@@ -207,10 +247,13 @@ impl Service {
                     match commands.recv_timeout(Duration::from_secs(30)) {
                         Ok(m) => Some(m),
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            *active_kill.lock().unwrap() = None;
+                            drop(session.take());
                             lifecycle.apply(LifecycleEvent::Disable);
                             return;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            *active_kill.lock().unwrap() = None;
                             session = None;
                             lifecycle.apply(LifecycleEvent::IdleTimeout);
                             continue;
@@ -234,7 +277,9 @@ impl Service {
                 let mut id = None;
                 let result = (|| -> Result<Status> {
                     if session.is_none() {
-                        session = Some(Session::start(&cache)?);
+                        let started = Session::start(&cache)?;
+                        *active_kill.lock().unwrap() = Some(started.kill_handle());
+                        session = Some(started);
                         lifecycle.apply(LifecycleEvent::ProcessStarted);
                         sync = true;
                     }
@@ -250,6 +295,7 @@ impl Service {
                     worker.send(&json!({}))
                 })();
                 let mut state = result.unwrap_or_else(|e| {
+                    *active_kill.lock().unwrap() = None;
                     session = None;
                     sync = false;
                     if id.is_none() {
@@ -271,6 +317,8 @@ impl Service {
                         ))
                         .is_err()
                     {
+                        *active_kill.lock().unwrap() = None;
+                        drop(session.take());
                         return;
                     }
                 } else if indexing && !pending && state.error.is_none() {
@@ -280,11 +328,23 @@ impl Service {
                 ctx.request_repaint();
             }
         });
+        next.worker = Some(worker);
+        *handle = Some(next);
+    }
+
+    pub fn shutdown_until(&self, deadline: std::time::Instant) -> bool {
+        let old = self.handle.lock().unwrap().take();
+        match old {
+            Some(mut handle) => handle.stop_and_join_until(deadline),
+            None => true,
+        }
     }
 
     pub fn changed(&self) {
         if let Some(h) = self.handle.lock().unwrap().as_ref() {
-            let _ = h.tx.send(CommandMsg::Sync);
+            if let Some(tx) = &h.tx {
+                let _ = tx.send(CommandMsg::Sync);
+            }
         }
     }
 
@@ -313,11 +373,13 @@ impl Service {
         q.intent == QueryIntent::Images
             && !q.keyword.is_empty()
             && self.handle.lock().unwrap().as_ref().is_some_and(|h| {
-                h.tx.send(CommandMsg::Query(
-                    id,
-                    json!({"query":q.keyword,"scope":q.scope,"exts":q.extensions}),
-                ))
-                .is_ok()
+                h.tx.as_ref().is_some_and(|tx| {
+                    tx.send(CommandMsg::Query(
+                        id,
+                        json!({"query":q.keyword,"scope":q.scope,"exts":q.extensions}),
+                    ))
+                    .is_ok()
+                })
             })
     }
 

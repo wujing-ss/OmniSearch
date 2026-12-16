@@ -117,6 +117,7 @@ pub(super) struct ImageQueue {
     pub(super) active: usize,
     pub(super) completed: usize,
     pub(super) error: Option<String>,
+    pub(super) shutdown: bool,
 }
 
 #[derive(Default)]
@@ -147,6 +148,9 @@ impl FtsIndexEngine {
         if crate::ocr::FORMATS.contains(&task.ext.as_str()) {
             let (lock, cv) = &self.ocr;
             let mut q = lock.lock().unwrap();
+            if q.shutdown {
+                return;
+            }
             if q.dirs.iter().any(|d| task.path.starts_with(d))
                 && q.seen.insert((task.file_id, task.expected_version))
             {
@@ -158,6 +162,9 @@ impl FtsIndexEngine {
         }
         let (lock, cv) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
+            if state.shutdown {
+                return;
+            }
             if state
                 .in_flight
                 .insert((task.file_id, task.expected_version))
@@ -196,6 +203,9 @@ impl FtsIndexEngine {
         types: &crate::config::ContentFileTypes,
     ) {
         let mut q = self.ocr.0.lock().unwrap();
+        if q.shutdown {
+            return;
+        }
         let generation = q.generation + 1;
         self.image_generation.store(generation, Ordering::Release);
         let switched = q.backend != types.ocr_backend;

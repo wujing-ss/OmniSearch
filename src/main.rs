@@ -4,6 +4,7 @@ mod clip;
 mod config;
 mod engine;
 mod extract;
+mod lifecycle;
 mod model;
 mod ocr;
 mod platform;
@@ -16,6 +17,10 @@ use crate::config::AppConfig;
 use crate::engine::coordinator::Coordinator;
 use crate::engine::fts_index::{FtsIndexEngine, TwoCharStrategy};
 use crate::engine::local_index::LocalIndexEngine;
+use crate::lifecycle::{
+    LockAcquireError, SingleInstanceGuard, SingleInstanceSlot, DEFAULT_INSTANCE_MUTEX,
+    RESTART_LOCK_POLL_INTERVAL, RESTART_LOCK_WAIT_TIMEOUT,
+};
 use crate::model::SearchEvent;
 use crate::platform::tray::{self, TrayCommand};
 use crate::platform::{hotkey, icon, window};
@@ -23,41 +28,6 @@ use crate::ui::app::{OmniSearchApp, BAR_WIDTH, COMPACT_HEIGHT};
 use std::sync::atomic::{AtomicBool, AtomicIsize};
 use std::sync::mpsc;
 use std::sync::Arc;
-use windows_sys::core::w;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
-
-struct SingleInstanceGuard(HANDLE);
-
-impl SingleInstanceGuard {
-    fn acquire() -> Option<Self> {
-        unsafe {
-            let handle = CreateMutexW(
-                std::ptr::null(),
-                1,
-                w!("Local\\OmniSearch_SingleInstance_Mutex"),
-            );
-            if handle.is_null() {
-                return Some(Self(std::ptr::null_mut()));
-            }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(handle);
-                return None;
-            }
-            Some(Self(handle))
-        }
-    }
-}
-
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 fn load_chinese_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -96,25 +66,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ocr::worker();
         return Ok(());
     }
-    let restarting = mode == Some("--restart-storage");
-    let mut guard = SingleInstanceGuard::acquire();
-    if restarting || mode == Some("--restart-update") {
-        for _ in 0..200 {
-            if guard.is_some() {
-                break;
+    if mode == Some("--recover-update") {
+        if let Some(stage_dir) = std::env::args_os().nth(2) {
+            let outcome = update::installer::recover_from_staging(
+                std::path::Path::new(&stage_dir),
+                std::env::args_os().any(|a| a == "--force"),
+            )?;
+            eprintln!("[OmniSearch] update recovery outcome: {outcome:?}");
+        }
+        return Ok(());
+    }
+    let restarting_storage = mode == Some("--restart-storage");
+    let restarting_update = mode == Some("--restart-update");
+    let guard_result = if restarting_storage || restarting_update {
+        SingleInstanceGuard::try_acquire_named_with_timeout(
+            DEFAULT_INSTANCE_MUTEX,
+            RESTART_LOCK_WAIT_TIMEOUT,
+            RESTART_LOCK_POLL_INTERVAL,
+        )
+    } else {
+        SingleInstanceGuard::try_acquire()
+    };
+    let instance_guard = match guard_result {
+        Ok(guard) => guard,
+        Err(LockAcquireError::OsError(code)) => {
+            storage::notice(&format!(
+                "无法创建单实例互斥锁（系统错误码：{code}），为避免并发写库已阻止启动。"
+            ));
+            return Err(format!("CreateMutexW failed with Win32 error {code}").into());
+        }
+        Err(LockAcquireError::AlreadyRunning) => {
+            if restarting_storage {
+                storage::notice(
+                    "等待旧的 OmniSearch 进程退出超时，未能开始迁移数据目录。请手动退出旧进程后重试。",
+                );
+                return Err("waiting for previous instance lock timed out".into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            guard = SingleInstanceGuard::acquire();
+            if restarting_update {
+                storage::notice(
+                    "等待旧的 OmniSearch 进程退出超时，未能完成更新启动。请手动退出旧进程后重试。",
+                );
+                return Err("waiting for previous instance lock timed out".into());
+            }
+            return Ok(());
+        }
+    };
+    let instance_slot = SingleInstanceSlot::new(instance_guard);
+    if !restarting_update {
+        if let Ok(exe_dir) = std::env::current_exe().and_then(|p| {
+            p.parent()
+                .map(std::path::Path::to_path_buf)
+                .ok_or_else(|| std::io::Error::other("missing exe parent"))
+        }) {
+            update::cleanup_safe_leftover_stagings(&exe_dir);
         }
     }
-    let Some(_instance_guard) = guard else {
-        return Ok(());
-    };
-    if let Err(err) = storage::initialize(restarting) {
+    if let Err(err) = storage::initialize(restarting_storage) {
         storage::notice(&format!(
             "无法打开数据目录。请检查磁盘和目录设置后重试。\n{err:#}"
         ));
-        return Ok(());
+        return Err(err.into());
     }
 
     let config = AppConfig::load();
@@ -131,27 +142,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inner_size([BAR_WIDTH, COMPACT_HEIGHT])
         .with_title("OmniSearch");
     platform::renderer::run(viewport, !start_hidden, move |ctx, hwnd| {
-        create_app(config, start_hidden, ctx, hwnd)
+        create_app(config, start_hidden, ctx, hwnd, instance_slot)
     })
 }
 
-fn create_app(
-    config: AppConfig,
-    start_hidden: bool,
-    ctx: egui::Context,
-    hwnd: isize,
-) -> OmniSearchApp {
-    load_chinese_fonts(&ctx);
-    let (search_tx, search_rx) = mpsc::channel::<SearchEvent>();
-    let (hotkey_tx, hotkey_rx) = mpsc::channel::<()>();
-    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
-
-    let app_hwnd = Arc::new(AtomicIsize::new(hwnd));
-    let is_visible = Arc::new(AtomicBool::new(!start_hidden));
-
+pub(crate) fn build_coordinator(
+    config: &AppConfig,
+    search_tx: mpsc::Sender<SearchEvent>,
+    ctx: &egui::Context,
+    is_visible: &Arc<AtomicBool>,
+) -> anyhow::Result<Arc<Coordinator>> {
     let on_index_change: engine::IndexChanged = {
         let ctx = ctx.clone();
-        let visible = Arc::clone(&is_visible);
+        let visible = Arc::clone(is_visible);
         Arc::new(move || {
             if visible.load(std::sync::atomic::Ordering::Relaxed) {
                 ctx.request_repaint();
@@ -165,8 +168,7 @@ fn create_app(
         TwoCharStrategy::BigramIndex,
         Some(Arc::clone(&on_index_change)),
         true,
-    )
-    .expect("failed to open index.db");
+    )?;
 
     fts_index.set_index_policy(config.indexing);
     let local_index = LocalIndexEngine::new(
@@ -181,9 +183,37 @@ fn create_app(
                 .expect("usage database"),
         ),
     );
-    let coordinator = Coordinator::new(local_index, fts_index, search_tx, ctx.clone());
+    let coordinator = Arc::new(Coordinator::new(
+        local_index,
+        fts_index,
+        search_tx,
+        ctx.clone(),
+    ));
+    coordinator
+        .clip()
+        .configure(config, coordinator.index_db_path(), ctx);
+    Ok(coordinator)
+}
 
-    hotkey::start_double_ctrl_hook(
+fn create_app(
+    config: AppConfig,
+    start_hidden: bool,
+    ctx: egui::Context,
+    hwnd: isize,
+    instance_slot: SingleInstanceSlot,
+) -> OmniSearchApp {
+    load_chinese_fonts(&ctx);
+    let (search_tx, search_rx) = mpsc::channel::<SearchEvent>();
+    let (hotkey_tx, hotkey_rx) = mpsc::channel::<()>();
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
+
+    let app_hwnd = Arc::new(AtomicIsize::new(hwnd));
+    let is_visible = Arc::new(AtomicBool::new(!start_hidden));
+
+    let coordinator = build_coordinator(&config, search_tx.clone(), &ctx, &is_visible)
+        .expect("failed to open index.db");
+
+    let hotkey_handle = hotkey::start_double_ctrl_hook(
         hotkey_tx,
         ctx.clone(),
         Arc::clone(&app_hwnd),
@@ -199,10 +229,13 @@ fn create_app(
     OmniSearchApp::new(
         config,
         coordinator,
+        search_tx,
         search_rx,
         hotkey_rx,
         tray_rx,
+        hotkey_handle,
         tray_handle,
+        instance_slot,
         app_hwnd,
         is_visible,
         start_hidden,

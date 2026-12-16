@@ -17,13 +17,25 @@ pub(in crate::engine) use database::metadata_mtime_ns;
 use scheduler::ExtractionTask;
 
 use crate::config::IndexPolicy;
+use crate::plugins::process::ProcessKillHandle;
 use database::{default_db_path, query_counts, FtsDatabases};
 use scheduler::{ImageQueue, QueueState};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use writer::ExtractedBatchItem;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FtsShutdownReport {
+    pub workers_stopped: bool,
+    pub writer_flushed: bool,
+    pub write_error: Option<String>,
+    pub db_closed: bool,
+    pub clip_stopped: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TwoCharStrategy {
@@ -42,7 +54,11 @@ pub struct FtsIndexEngine {
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     ocr: (Mutex<ImageQueue>, Condvar),
     spawn_workers: bool,
-    writer: OnceLock<mpsc::SyncSender<ExtractedBatchItem>>,
+    writer: Mutex<Option<mpsc::SyncSender<ExtractedBatchItem>>>,
+    doc_workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    ocr_workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    writer_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    active_ocr_kills: Mutex<HashMap<usize, ProcessKillHandle>>,
     rapid_sessions: AtomicUsize,
     image_generation: AtomicU64,
     doc_capacity: usize,
@@ -66,14 +82,18 @@ impl FtsIndexEngine {
     ) -> anyhow::Result<Arc<Self>> {
         let db = FtsDatabases::open(db_path)?;
         let (indexed, pending) = {
-            let conn = db.read_conn.lock().unwrap();
+            let conn = db.lock_read()?;
             query_counts(&conn)
         };
 
         let cores = thread::available_parallelism().map_or(4, usize::from);
         let engine = Arc::new(Self {
             clip: Default::default(),
-            writer: OnceLock::new(),
+            writer: Mutex::new(None),
+            doc_workers: Mutex::new(Vec::new()),
+            ocr_workers: Mutex::new(Vec::new()),
+            writer_thread: Mutex::new(None),
+            active_ocr_kills: Mutex::new(HashMap::new()),
             rapid_sessions: AtomicUsize::new(0),
             image_generation: AtomicU64::new(0),
             doc_capacity: Self::adaptive_worker_count(cores),
@@ -123,10 +143,133 @@ impl FtsIndexEngine {
 
     pub(super) fn refresh_counts(&self) {
         self.content_revision.fetch_add(1, Ordering::Release);
-        if let Ok(conn) = self.db.read_conn.lock() {
+        if let Ok(conn) = self.db.lock_read() {
             let (indexed, pending) = query_counts(&conn);
             self.content_indexed.store(indexed, Ordering::Relaxed);
             self.content_pending.store(pending, Ordering::Relaxed);
+        }
+    }
+
+    /// Deterministically stops accepting new work, interrupts active OCR/CLIP subprocesses,
+    /// drains and flushes the SQLite writer queue, joins background threads within `timeout`,
+    /// and closes all database connections within the single shared deadline.
+    #[cfg(test)]
+    pub fn shutdown(&self, timeout: Duration) -> FtsShutdownReport {
+        self.shutdown_until(Instant::now() + timeout)
+    }
+
+    pub fn shutdown_until(&self, deadline: Instant) -> FtsShutdownReport {
+        // 1. Stop accepting new tasks and wake document workers.
+        {
+            let (lock, cv) = &*self.queue;
+            if let Ok(mut state) = lock.lock() {
+                state.shutdown = true;
+                state.pending.clear();
+                cv.notify_all();
+            }
+        }
+
+        // 2. Stop OCR queue and terminate any blocked OCR subprocesses immediately.
+        {
+            let (lock, cv) = &self.ocr;
+            if let Ok(mut q) = lock.lock() {
+                q.shutdown = true;
+                q.generation += 1;
+                self.image_generation.store(q.generation, Ordering::Release);
+                q.dirs.clear();
+                q.tasks.clear();
+                cv.notify_all();
+            }
+            if let Ok(mut kills) = self.active_ocr_kills.lock() {
+                for (_, kill) in kills.drain() {
+                    kill.kill();
+                }
+            }
+        }
+
+        // 3. Join document and OCR worker threads so all sender clones drop.
+        let join_until = |handle: thread::JoinHandle<()>, until: Instant| -> bool {
+            while !handle.is_finished() {
+                let now = Instant::now();
+                if now >= until {
+                    return false;
+                }
+                thread::sleep(
+                    until
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            handle.join().is_ok()
+        };
+
+        let mut workers_stopped = true;
+        let doc_handles = self
+            .doc_workers
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        let ocr_handles = self
+            .ocr_workers
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let worker_deadline = Instant::now() + remaining.mul_f32(0.5);
+        for h in doc_handles.into_iter().chain(ocr_handles) {
+            workers_stopped &= join_until(h, worker_deadline.min(deadline));
+        }
+
+        // 4. Close the main writer channel and wait for the writer thread to commit buffered items.
+        if let Ok(mut tx) = self.writer.lock() {
+            tx.take();
+        }
+        let mut writer_panicked = false;
+        let writer_flushed = match self.writer_thread.lock().ok().and_then(|mut w| w.take()) {
+            Some(handle) => {
+                while !handle.is_finished() {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+                if handle.is_finished() {
+                    match handle.join() {
+                        Ok(()) => true,
+                        Err(_) => {
+                            writer_panicked = true;
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+
+        // 5. Stop Chinese-CLIP worker and reclaim its subprocess within the same deadline.
+        let clip_stopped = self.clip.shutdown_until(deadline);
+
+        // 6. Checkpoint and release all SQLite connections within the same deadline
+        // without forcefully killing threads holding DB locks.
+        let db_closed = self.db.close_until(deadline);
+        let mut write_error = self.write_error.lock().ok().and_then(|e| e.clone());
+        if writer_panicked && write_error.is_none() {
+            write_error = Some("索引写入线程异常中止".into());
+        }
+
+        FtsShutdownReport {
+            workers_stopped,
+            writer_flushed,
+            write_error,
+            db_closed,
+            clip_stopped,
         }
     }
 
@@ -150,7 +293,23 @@ impl Drop for FtsIndexEngine {
         let (lock, cv) = &*self.queue;
         if let Ok(mut state) = lock.lock() {
             state.shutdown = true;
+            state.pending.clear();
             cv.notify_all();
+        }
+        let (ocr_lock, ocr_cv) = &self.ocr;
+        if let Ok(mut q) = ocr_lock.lock() {
+            q.shutdown = true;
+            q.dirs.clear();
+            q.tasks.clear();
+            ocr_cv.notify_all();
+        }
+        if let Ok(mut kills) = self.active_ocr_kills.lock() {
+            for (_, kill) in kills.drain() {
+                kill.kill();
+            }
+        }
+        if let Ok(mut tx) = self.writer.lock() {
+            tx.take();
         }
     }
 }
@@ -1296,8 +1455,7 @@ mod tests {
             let build_elapsed = build_start.elapsed();
             engine
                 .db
-                .write_conn
-                .lock()
+                .lock_write()
                 .unwrap()
                 .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
                 .unwrap();
@@ -1346,4 +1504,201 @@ mod tests {
             let _ = std::fs::remove_file(&db);
         }
     }
+
+    #[test]
+    fn fts_shutdown_flushes_writes_preserves_pending_and_reclaims_subprocesses() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "omni-fts-shutdown-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.db");
+        let done_doc = dir.join("committed.txt");
+        std::fs::write(&done_doc, "第一阶段优雅退出写入队列刷盘验证正文").unwrap();
+
+        let engine = FtsIndexEngine::open(&db, TwoCharStrategy::BigramIndex, None, true).unwrap();
+
+        // Spawn a real long-running child process and register it as an active OCR subprocess.
+        let mut sleep_cmd = Command::new("cmd.exe");
+        sleep_cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+        let proc = crate::plugins::process::JsonLineProcess::spawn(
+            sleep_cmd,
+            crate::plugins::process::ProcessConfig::default(),
+        )
+        .unwrap();
+        let kill = proc.kill_handle();
+        engine.active_ocr_kills.lock().unwrap().insert(0, kill);
+
+        // Enqueue one real file to be extracted and committed, plus several pending rows in DB.
+        let meta = std::fs::metadata(&done_doc).unwrap();
+        let real_task = engine
+            .upsert_single_file(
+                &done_doc,
+                false,
+                meta.len() as i64,
+                metadata_mtime_ns(&meta),
+            )
+            .unwrap()
+            .unwrap();
+        engine.enqueue_task(real_task);
+
+        let mut pending_items = Vec::new();
+        for i in 0..8 {
+            pending_items.push((dir.join(format!("queued_{i}.txt")), false, 16, i + 10));
+        }
+        let pending_tasks = engine.sync_scanned_batch(&pending_items).unwrap();
+        assert_eq!(pending_tasks.len(), 8);
+
+        // Wait until the real document is extracted and handed to the writer queue.
+        let wait_start = Instant::now();
+        while engine.search_content("优雅退出", None, &[], 5).is_empty()
+            && wait_start.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Shutdown while OCR subprocess is active and pending rows exist.
+        let report = engine.shutdown(Duration::from_secs(5));
+        assert!(report.workers_stopped);
+        assert!(report.writer_flushed);
+        assert!(report.db_closed);
+        assert!(report.clip_stopped);
+        assert!(report.write_error.is_none());
+
+        // The registered subprocess must have been killed immediately.
+        let err = proc
+            .recv_line(Duration::from_secs(2), "subprocess still alive")
+            .unwrap_err();
+        assert!(err.to_string().contains("异常退出"), "unexpected: {err}");
+        drop(proc);
+
+        // Enqueueing after shutdown is ignored safely.
+        engine.enqueue_task(pending_tasks[0].clone());
+        assert_eq!(engine.queue.0.lock().unwrap().pending.len(), 0);
+        drop(engine);
+
+        // Reopen database cleanly: quick_check passes, committed doc is searchable,
+        // and untouched pending items remain recoverable (content_ok = 0).
+        let reopened =
+            FtsIndexEngine::open(&db, TwoCharStrategy::BigramIndex, None, false).unwrap();
+        assert_eq!(reopened.search_content("优雅退出", None, &[], 5).len(), 1);
+        let (indexed, pending, _) = reopened.counts();
+        assert_eq!(indexed, 1);
+        assert_eq!(pending, 8);
+        let check: String = reopened
+            .db
+            .lock_read()
+            .unwrap()
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        drop(reopened);
+
+        let _ = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .creation_flags(crate::plugins::process::HIDDEN_BELOW_NORMAL_FLAGS)
+            .status();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn audit_cases_shutdown_deadline() {
+    let d = tempfile::tempdir().unwrap();
+    let engine = FtsIndexEngine::open(
+        &d.path().join("index.db"),
+        TwoCharStrategy::BigramIndex,
+        None,
+        false,
+    )
+    .unwrap();
+    let e = engine.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _g = e.db.lock_read().unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(7100));
+    });
+    rx.recv().unwrap();
+    let t = Instant::now();
+    let r = engine.shutdown(Duration::from_millis(6000));
+    let elapsed = t.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(6600),
+        "shutdown exceeded 6s budget: elapsed={elapsed:?}"
+    );
+    assert!(
+        !r.db_closed,
+        "shutdown must report db_closed=false when read lock is held past deadline"
+    );
+    worker.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn audit2_wal_deadline() {
+    let d = tempfile::tempdir().unwrap();
+    let db = d.path().join("index.db");
+    let e = FtsIndexEngine::open(&db, TwoCharStrategy::BigramIndex, None, false).unwrap();
+    e.db.lock_write()
+        .unwrap()
+        .execute_batch("CREATE TABLE audit2(x); INSERT INTO audit2 VALUES(1);")
+        .unwrap();
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM audit2;")
+        .unwrap();
+    e.db.lock_write()
+        .unwrap()
+        .execute_batch("INSERT INTO audit2 VALUES(2);")
+        .unwrap();
+    let copy = e.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _g = copy.db.lock_read().unwrap();
+        tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(5300));
+    });
+    rx.recv().unwrap();
+    let t = Instant::now();
+    let r = e.shutdown(Duration::from_secs(6));
+    let elapsed = t.elapsed();
+    worker.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(6600),
+        "WAL checkpoint exceeded 6s budget: elapsed={elapsed:?}"
+    );
+    assert!(r.db_closed);
+    // Committed WAL rows remain durable even when truncation was skipped due to an external reader.
+    drop(reader);
+    let verify = rusqlite::Connection::open(&db).unwrap();
+    let count: i64 = verify
+        .query_row("SELECT COUNT(*) FROM audit2", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn audit2_writer_panic() {
+    let d = tempfile::tempdir().unwrap();
+    let e = FtsIndexEngine::open(
+        &d.path().join("index.db"),
+        TwoCharStrategy::BigramIndex,
+        None,
+        false,
+    )
+    .unwrap();
+    *e.writer_thread.lock().unwrap() = Some(std::thread::spawn(|| panic!("injected writer panic")));
+    let r = e.shutdown(Duration::from_secs(2));
+    assert!(!r.writer_flushed);
+    assert!(r.write_error.is_some());
 }

@@ -1,6 +1,6 @@
 [package]
 name = "omnisearch"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Windows app launcher and local file search tool"
 license = "MIT"

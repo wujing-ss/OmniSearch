@@ -167,6 +167,10 @@ impl Session {
         Ok(Self { proc })
     }
 
+    pub fn kill_handle(&self) -> crate::plugins::process::ProcessKillHandle {
+        self.proc.kill_handle()
+    }
+
     pub fn read(&mut self, path: &Path) -> anyhow::Result<Result<Vec<Line>, RecognitionError>> {
         let payload = serde_json::to_string(path)?;
         let response = self.proc.request_line(

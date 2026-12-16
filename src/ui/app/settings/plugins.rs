@@ -19,8 +19,39 @@ impl ImageSearchPlugin {
             })
     }
 
-    fn uninstall(&mut self, ui: &mut Ui) -> bool {
-        if self.manager.is_busy(PluginId::RapidOcr) {
+    pub(in crate::ui::app) fn start_install_if_allowed<F>(
+        &mut self,
+        id: PluginId,
+        shutting_down: bool,
+        task: F,
+    ) -> bool
+    where
+        F: FnOnce(crate::plugins::status::StatusTracker) -> anyhow::Result<()> + Send + 'static,
+    {
+        if shutting_down {
+            return false;
+        }
+        self.manager.start_install(id, task)
+    }
+
+    pub(in crate::ui::app) fn start_uninstall_if_allowed<F>(
+        &mut self,
+        id: PluginId,
+        shutting_down: bool,
+        task: F,
+    ) -> bool
+    where
+        F: FnOnce() -> anyhow::Result<()> + Send + 'static,
+    {
+        if shutting_down {
+            return false;
+        }
+        self.manager.start_uninstall(id, task)
+    }
+
+    fn uninstall(&mut self, ui: &mut Ui, shutting_down: bool) -> bool {
+        if shutting_down || self.manager.is_busy(PluginId::RapidOcr) {
+            self.confirm_remove = false;
             return false;
         }
         if !self.confirm_remove {
@@ -32,9 +63,11 @@ impl ImageSearchPlugin {
         ui.label("将独立 Python 环境和模型移至回收站，保留图片和目录配置。");
         if ui.button("确认移至回收站").clicked() {
             self.confirm_remove = false;
-            self.manager
-                .start_uninstall(PluginId::RapidOcr, crate::ocr::uninstall_rapid);
-            return true;
+            return self.start_uninstall_if_allowed(
+                PluginId::RapidOcr,
+                shutting_down,
+                crate::ocr::uninstall_rapid,
+            );
         }
         if ui.button("取消").clicked() {
             self.confirm_remove = false;
@@ -46,6 +79,7 @@ impl ImageSearchPlugin {
 impl OmniSearchApp {
     fn semantic_settings(&mut self, ui: &mut Ui) {
         use crate::clip;
+        let shutting_down = self.is_shutting_down();
         let plugin = &mut self.image_search;
         plugin.manager.refresh(
             PluginId::ChineseClip,
@@ -59,10 +93,16 @@ impl OmniSearchApp {
         } else if !plugin.manager.is_installed(PluginId::ChineseClip) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("智能搜图").font(bold(14.)).color(INK));
-                if ui.button("下载 Chinese-CLIP  ·  约 790 MB").clicked() {
-                    plugin.manager.start_install(PluginId::ChineseClip, |t| {
+                if ui
+                    .add_enabled(
+                        !shutting_down,
+                        egui::Button::new("下载 Chinese-CLIP  ·  约 790 MB"),
+                    )
+                    .clicked()
+                    && plugin.start_install_if_allowed(PluginId::ChineseClip, shutting_down, |t| {
                         crate::plugins::chinese_clip::install_with_tracker(Some(&t))
-                    });
+                    })
+                {
                     ui.ctx().request_repaint();
                 }
             });
@@ -120,6 +160,7 @@ impl OmniSearchApp {
     pub(super) fn plugins(&mut self, ui: &mut Ui) -> bool {
         let palette = self.palette;
         let owner = self.ensure_hwnd();
+        let shutting_down = self.is_shutting_down();
         let types = &mut self.config.content_types;
         use crate::ocr::{self, Backend};
         self.image_search.manager.refresh(
@@ -137,7 +178,9 @@ impl OmniSearchApp {
             &mut types.ocr,
         );
         if !types.ocr {
-            if rapid_ready && self.image_search.uninstall(ui) && types.ocr_backend == Backend::Rapid
+            if rapid_ready
+                && self.image_search.uninstall(ui, shutting_down)
+                && types.ocr_backend == Backend::Rapid
             {
                 types.ocr_backend = Backend::Windows;
                 changed = true;
@@ -178,13 +221,19 @@ impl OmniSearchApp {
                 ui.spinner();
                 ui.label("正在处理插件…");
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
-            } else if !ready && ui.button("下载 · 110 MB").clicked() {
-                self.image_search
-                    .manager
-                    .start_install(PluginId::RapidOcr, |t| {
+            } else if !ready
+                && ui
+                    .add_enabled(!shutting_down, egui::Button::new("下载 · 110 MB"))
+                    .clicked()
+            {
+                self.image_search.start_install_if_allowed(
+                    PluginId::RapidOcr,
+                    shutting_down,
+                    |t| {
                         let dir = crate::plugins::rapid_ocr::root()?;
                         crate::plugins::rapid_ocr::install_with_tracker(&dir, Some(&t))
-                    });
+                    },
+                );
             }
         });
         ui.collapsing("管理本地插件", |ui| {
@@ -227,7 +276,7 @@ impl OmniSearchApp {
                 });
             }
             if ready && types.ocr_backend != Backend::Rapid {
-                self.image_search.uninstall(ui);
+                self.image_search.uninstall(ui, shutting_down);
             }
         });
         let hint = if ready {
@@ -370,5 +419,19 @@ impl OmniSearchApp {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_operations_are_blocked_during_shutdown() {
+        let mut plugin = ImageSearchPlugin::default();
+        assert!(!plugin.start_install_if_allowed(PluginId::RapidOcr, true, |_| Ok(())));
+        assert!(!plugin.start_install_if_allowed(PluginId::ChineseClip, true, |_| Ok(())));
+        assert!(!plugin.start_uninstall_if_allowed(PluginId::RapidOcr, true, || Ok(())));
+        assert!(!plugin.installing());
     }
 }

@@ -1,27 +1,103 @@
 use super::schema::init_schema;
 use rusqlite::{params, Connection, OpenFlags};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+fn try_lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10));
+                std::thread::sleep(sleep_for);
+            }
+            Err(TryLockError::Poisoned(_)) => return None,
+        }
+    }
+}
+
+pub(super) struct ConnGuard<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl Deref for ConnGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("connection verified open")
+    }
+}
+
+impl DerefMut for ConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("connection verified open")
+    }
+}
 
 pub(super) struct FtsDatabases {
-    pub(super) write_conn: Arc<Mutex<Connection>>,
-    pub(super) read_conn: Arc<Mutex<Connection>>,
-    pub(super) search_conn: Mutex<Connection>,
+    pub(super) write_conn: Arc<Mutex<Option<Connection>>>,
+    pub(super) read_conn: Arc<Mutex<Option<Connection>>>,
+    pub(super) search_conn: Mutex<Option<Connection>>,
 }
 
 impl FtsDatabases {
-    pub(super) fn lock_write(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
-        self.write_conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("索引写入锁异常"))
+    fn lock_conn<'a>(
+        mutex: &'a Mutex<Option<Connection>>,
+        lock_err: &'static str,
+    ) -> anyhow::Result<ConnGuard<'a>> {
+        let guard = mutex.lock().map_err(|_| anyhow::anyhow!("{lock_err}"))?;
+        anyhow::ensure!(guard.is_some(), "索引数据库已关闭");
+        Ok(ConnGuard(guard))
     }
 
-    pub(super) fn lock_search(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
-        self.search_conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("索引读取锁异常"))
+    pub(super) fn lock_write(&self) -> anyhow::Result<ConnGuard<'_>> {
+        Self::lock_conn(&self.write_conn, "索引写入锁异常")
     }
+
+    pub(super) fn lock_read(&self) -> anyhow::Result<ConnGuard<'_>> {
+        Self::lock_conn(&self.read_conn, "索引读取锁异常")
+    }
+
+    pub(super) fn lock_search(&self) -> anyhow::Result<ConnGuard<'_>> {
+        Self::lock_conn(&self.search_conn, "索引读取锁异常")
+    }
+
+    pub(super) fn close_until(&self, deadline: Instant) -> bool {
+        let mut readers_closed = true;
+        if let Some(mut guard) = try_lock_until(&self.read_conn, deadline) {
+            guard.take();
+        } else {
+            readers_closed = false;
+        }
+        if let Some(mut guard) = try_lock_until(&self.search_conn, deadline) {
+            guard.take();
+        } else {
+            readers_closed = false;
+        }
+        let writer_closed = if let Some(mut guard) = try_lock_until(&self.write_conn, deadline) {
+            if let Some(conn) = guard.take() {
+                // WAL commits are already durable in the -wal file. Truncation is an
+                // optional cleanup and must stay strictly within remaining shutdown budget.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if readers_closed && remaining >= Duration::from_millis(40) {
+                    let cp_timeout = (remaining / 4).min(Duration::from_millis(100));
+                    let _ = conn.busy_timeout(cp_timeout);
+                    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
+                drop(conn);
+            }
+            true
+        } else {
+            false
+        };
+        readers_closed && writer_closed
+    }
+
     pub(super) fn open(db_path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -43,9 +119,9 @@ impl FtsDatabases {
         search_conn.execute_batch("PRAGMA cache_size = -4096; PRAGMA mmap_size = 4194304;")?;
 
         Ok(Self {
-            write_conn: Arc::new(Mutex::new(write_conn)),
-            read_conn: Arc::new(Mutex::new(read_conn)),
-            search_conn: Mutex::new(search_conn),
+            write_conn: Arc::new(Mutex::new(Some(write_conn))),
+            read_conn: Arc::new(Mutex::new(Some(read_conn))),
+            search_conn: Mutex::new(Some(search_conn)),
         })
     }
 
@@ -58,14 +134,16 @@ impl FtsDatabases {
     pub(super) fn release_idle_pages(&self) {
         // This is best effort. Never block the UI on an active query or writer.
         for connection in [&self.read_conn, &self.write_conn, &self.search_conn] {
-            if let Ok(conn) = connection.try_lock() {
-                let _ = conn.execute_batch("PRAGMA shrink_memory");
+            if let Ok(guard) = connection.try_lock() {
+                if let Some(conn) = guard.as_ref() {
+                    let _ = conn.execute_batch("PRAGMA shrink_memory");
+                }
             }
         }
     }
 
     pub(super) fn count_by_root(&self, roots: &[PathBuf]) -> Vec<(PathBuf, usize)> {
-        let Ok(conn) = self.read_conn.lock() else {
+        let Ok(conn) = self.lock_read() else {
             return roots.iter().map(|r| (r.clone(), 0)).collect();
         };
         let mut results = Vec::with_capacity(roots.len());

@@ -10,7 +10,7 @@ use crate::model::{IndexStatus, QueryIntent, SearchEvent, UnifiedQuery};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,9 @@ pub struct Coordinator {
     filename_engine: Arc<LocalIndexEngine>,
     fts_engine: Arc<FtsIndexEngine>,
     request_id: Arc<AtomicU64>,
-    requests: Sender<SearchRequest>,
+    requests: Mutex<Option<Sender<SearchRequest>>>,
+    filename_worker: Mutex<Option<thread::JoinHandle<()>>>,
+    content_worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Coordinator {
@@ -54,7 +56,7 @@ impl Coordinator {
         let latest = Arc::clone(&request_id);
         let events = event_tx.clone();
         let ctx = egui_ctx.clone();
-        thread::spawn(move || {
+        let filename_worker = thread::spawn(move || {
             for req in filename_rx {
                 let cancel = CancelToken::new(Arc::clone(&latest), req.id);
                 if cancel.is_cancelled() {
@@ -95,7 +97,7 @@ impl Coordinator {
         let images =
             ImageTextProvider::new(Arc::clone(&fts_engine), Arc::clone(&filename_engine.usage));
         let latest = Arc::clone(&request_id);
-        thread::spawn(move || {
+        let content_worker = thread::spawn(move || {
             content_worker(
                 content_rx,
                 latest,
@@ -109,7 +111,81 @@ impl Coordinator {
             filename_engine,
             fts_engine,
             request_id,
-            requests,
+            requests: Mutex::new(Some(requests)),
+            filename_worker: Mutex::new(Some(filename_worker)),
+            content_worker: Mutex::new(Some(content_worker)),
+        }
+    }
+
+    /// Deterministically stops search workers, local index scanning/watching,
+    /// FTS/OCR/CLIP workers & subprocesses, and closes all SQLite databases within a
+    /// single shared deadline.
+    #[cfg(test)]
+    pub fn shutdown(&self, timeout: Duration) -> crate::lifecycle::ShutdownReport {
+        self.shutdown_until(Instant::now() + timeout)
+    }
+
+    pub fn shutdown_until(&self, deadline: Instant) -> crate::lifecycle::ShutdownReport {
+        let join_until = |handle: thread::JoinHandle<()>, until: Instant| -> bool {
+            while !handle.is_finished() {
+                let now = Instant::now();
+                if now >= until {
+                    return false;
+                }
+                thread::sleep(
+                    until
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            handle.join().is_ok()
+        };
+
+        // 1. Cancel active queries and close search channels.
+        self.cancel_search();
+        if let Ok(mut tx) = self.requests.lock() {
+            tx.take();
+        }
+        let search_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .mul_f32(0.2);
+        let search_deadline = (Instant::now() + search_budget).min(deadline);
+        let mut search_workers_stopped = true;
+        if let Ok(mut h) = self.filename_worker.lock() {
+            if let Some(handle) = h.take() {
+                search_workers_stopped &= join_until(handle, search_deadline);
+            }
+        }
+        if let Ok(mut h) = self.content_worker.lock() {
+            if let Some(handle) = h.take() {
+                search_workers_stopped &= join_until(handle, search_deadline);
+            }
+        }
+
+        // 2. Stop directory scanner and filesystem watcher before stopping FTS.
+        let local_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .mul_f32(0.35);
+        let local_deadline = (Instant::now() + local_budget).min(deadline);
+        let local_index_stopped = self.filename_engine.shutdown_until(local_deadline);
+
+        // 3. Stop FTS extraction/OCR workers, flush writer queue, stop CLIP, close index.db.
+        let fts_report = self.fts_engine.shutdown_until(deadline);
+
+        // 4. Close usage.db within the same deadline.
+        let usage_closed = self.filename_engine.usage.close_until(deadline);
+
+        crate::lifecycle::ShutdownReport {
+            local_index_stopped,
+            fts_workers_stopped: fts_report.workers_stopped,
+            fts_writer_flushed: fts_report.writer_flushed,
+            fts_write_error: fts_report.write_error,
+            fts_db_closed: fts_report.db_closed,
+            clip_stopped: fts_report.clip_stopped,
+            usage_closed,
+            search_workers_stopped,
+            hotkey_stopped: false,
+            tray_stopped: false,
         }
     }
 
@@ -237,13 +313,17 @@ impl Coordinator {
             _ if query.keyword.chars().nth(2).is_some() => 28,
             _ => 42,
         };
-        let _ = self.requests.send(SearchRequest {
-            id,
-            query,
-            filename_limit,
-            content_limit,
-            content_due: Instant::now() + Duration::from_millis(delay),
-        });
+        if let Ok(guard) = self.requests.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(SearchRequest {
+                    id,
+                    query,
+                    filename_limit,
+                    content_limit,
+                    content_due: Instant::now() + Duration::from_millis(delay),
+                });
+            }
+        }
     }
 }
 
@@ -604,5 +684,20 @@ mod tests {
         // FilenameOnly intent must skip SQLite content search
         let q = parse_query("预算", QueryIntent::FilenameOnly, None);
         assert_eq!(q.intent, QueryIntent::FilenameOnly);
+    }
+
+    #[test]
+    fn coordinator_shutdown_stops_cleanly_within_budget() {
+        use crate::engine::fts_index::TwoCharStrategy;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("coord-shutdown.db");
+        let fts = FtsIndexEngine::open(&db, TwoCharStrategy::BigramIndex, None, true).unwrap();
+        let files = LocalIndexEngine::new_empty();
+        let (tx, _rx) = mpsc::channel();
+        let coordinator = Coordinator::new(files, fts, tx, egui::Context::default());
+        let started = Instant::now();
+        let report = coordinator.shutdown(Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(report.is_engine_clean());
     }
 }

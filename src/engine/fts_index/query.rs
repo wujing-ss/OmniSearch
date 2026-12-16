@@ -325,7 +325,7 @@ impl FtsIndexEngine {
 
     pub fn get_cached_body(&self, path: &Path) -> Option<String> {
         let path_str = path.to_string_lossy().into_owned();
-        let conn = self.db.read_conn.lock().ok()?;
+        let conn = self.db.lock_read().ok()?;
         conn.query_row(
             "SELECT d.body
              FROM files f
@@ -351,7 +351,7 @@ impl FtsIndexEngine {
         {
             return Vec::new();
         }
-        let Ok(conn) = self.db.read_conn.lock() else {
+        let Ok(conn) = self.db.lock_read() else {
             return vec![];
         };
         conn.query_row(

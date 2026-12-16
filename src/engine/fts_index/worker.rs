@@ -61,10 +61,11 @@ impl FtsIndexEngine {
         // documents per extractor when SQLite is slower than extraction.
         let (batch_tx, batch_rx) = mpsc::sync_channel::<ExtractedBatchItem>(2 * worker_count);
 
+        let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let engine = Arc::clone(self);
             let tx = batch_tx.clone();
-            thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 crate::platform::window::set_current_thread_below_normal_priority();
                 let (lock, cv) = &*engine.queue;
                 loop {
@@ -90,26 +91,28 @@ impl FtsIndexEngine {
                         }
                     };
                     let item = extract_task_for_batch(&task);
-                    if tx.send(item).is_err() {
-                        break;
-                    }
+                    let send_ok = tx.send(item).is_ok();
 
                     if let Ok(mut state) = lock.lock() {
                         state.active_workers -= 1;
-                        if !state.pending.is_empty() {
+                        if !state.pending.is_empty() && !state.shutdown {
                             cv.notify_one();
                         }
                     }
+                    if !send_ok {
+                        break;
+                    }
                 }
-            });
+            }));
         }
-        self.writer.set(batch_tx).expect("writer already running");
+        self.doc_workers.lock().unwrap().extend(handles);
+        *self.writer.lock().unwrap() = Some(batch_tx);
         self.spawn_writer_thread(batch_rx);
     }
 
     pub(super) fn start_ocr(self: &Arc<Self>, slot: usize) {
         let engine = Arc::clone(self);
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             crate::platform::window::set_current_thread_below_normal_priority();
             let (lock, cv) = &engine.ocr;
             let mut session = None;
@@ -119,8 +122,11 @@ impl FtsIndexEngine {
                 let (task, generation, backend) = {
                     let mut q = lock.lock().unwrap();
                     loop {
-                        if q.dirs.is_empty() {
+                        if q.shutdown || q.dirs.is_empty() {
                             q.running.remove(&slot);
+                            engine.active_ocr_kills.lock().unwrap().remove(&slot);
+                            drop(q);
+                            drop(session.take());
                             return;
                         }
                         let allowed = slot < q.limits.current();
@@ -141,6 +147,7 @@ impl FtsIndexEngine {
                                 || active_backend != q.backend
                                 || q.paused)
                         {
+                            engine.active_ocr_kills.lock().unwrap().remove(&slot);
                             drop(q);
                             drop(session.take());
                             q = lock.lock().unwrap();
@@ -167,19 +174,28 @@ impl FtsIndexEngine {
                 let result = if unchanged() {
                     let read = (|| -> anyhow::Result<_> {
                         if active_backend != backend {
+                            engine.active_ocr_kills.lock().unwrap().remove(&slot);
                             drop(session.take());
                             active_backend = backend.clone();
                         }
                         if session.is_none() {
                             let proc = crate::ocr::Session::start(&backend)?;
+                            let kill = proc.kill_handle();
                             let lease = (backend == crate::ocr::Backend::Rapid)
                                 .then(|| RapidLease::acquire(&engine.rapid_sessions));
+                            engine.active_ocr_kills.lock().unwrap().insert(slot, kill);
                             session = Some((proc, lease));
+                            if lock.lock().is_ok_and(|q| q.shutdown) {
+                                engine.active_ocr_kills.lock().unwrap().remove(&slot);
+                                drop(session.take());
+                                anyhow::bail!("引擎正在停止");
+                            }
                         }
                         session.as_mut().unwrap().0.read(&task.path)
                     })();
                     last = Instant::now();
                     if read.is_err() {
+                        engine.active_ocr_kills.lock().unwrap().remove(&slot);
                         drop(session.take());
                     }
                     Some(read)
@@ -187,6 +203,14 @@ impl FtsIndexEngine {
                     None
                 };
                 let mut q = lock.lock().unwrap();
+                if q.shutdown {
+                    q.active = q.active.saturating_sub(1);
+                    q.running.remove(&slot);
+                    engine.active_ocr_kills.lock().unwrap().remove(&slot);
+                    drop(q);
+                    drop(session.take());
+                    return;
+                }
                 if generation != q.generation {
                     continue;
                 }
@@ -219,6 +243,7 @@ impl FtsIndexEngine {
                         q.meter = Meter::default();
                         cv.notify_all();
                         q.tasks.push(PrioritizedTask::new(task));
+                        engine.active_ocr_kills.lock().unwrap().remove(&slot);
                         drop(q);
                         drop(session.take());
                         continue;
@@ -235,17 +260,25 @@ impl FtsIndexEngine {
                     }
                     continue;
                 }
-                if engine
-                    .writer
-                    .get()
-                    .unwrap()
+                let writer = engine.writer.lock().unwrap().clone();
+                let Some(tx) = writer else {
+                    engine.active_ocr_kills.lock().unwrap().remove(&slot);
+                    drop(session.take());
+                    return;
+                };
+                if tx
                     .send(ExtractedBatchItem::Image(task, generation, lines))
                     .is_err()
                 {
+                    engine.active_ocr_kills.lock().unwrap().remove(&slot);
+                    drop(session.take());
                     return;
                 }
             }
         });
+        let mut workers = self.ocr_workers.lock().unwrap();
+        workers.retain(|h| !h.is_finished());
+        workers.push(handle);
     }
 }
 

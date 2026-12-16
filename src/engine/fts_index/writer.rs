@@ -188,7 +188,7 @@ impl FtsIndexEngine {
     ) {
         // Single dedicated batched SQLite writer thread
         let engine = Arc::clone(self);
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             crate::platform::window::set_current_thread_below_normal_priority();
             const BATCH_ITEMS: usize = 40;
             const BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -235,7 +235,9 @@ impl FtsIndexEngine {
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         if !buffer.is_empty() {
                             engine.flush_extracted_batch(&mut buffer);
+                            engine.refresh_counts();
                         }
+                        engine.is_extracting.store(false, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -272,6 +274,7 @@ impl FtsIndexEngine {
                 }
             }
         });
+        *self.writer_thread.lock().unwrap() = Some(handle);
     }
 
     pub(super) fn flush_extracted_batch(&self, buffer: &mut Vec<ExtractedBatchItem>) {
@@ -533,7 +536,7 @@ impl FtsIndexEngine {
         task: &ExtractionTask,
         lines: &[crate::ocr::Line],
     ) -> anyhow::Result<bool> {
-        let mut conn = self.db.write_conn.lock().unwrap();
+        let mut conn = self.db.lock_write()?;
         let tx = conn.transaction()?;
         let saved = self.save_image_in_tx(&tx, task, lines)?;
         tx.commit()?;
@@ -546,7 +549,7 @@ impl FtsIndexEngine {
         task: &ExtractionTask,
         body: Option<&str>,
     ) -> anyhow::Result<bool> {
-        let mut conn = self.db.write_conn.lock().unwrap();
+        let mut conn = self.db.lock_write()?;
         let tx = conn.transaction()?;
         let ok = apply_extraction_in_tx(&tx, task, body, self.strategy)?;
         if ok {

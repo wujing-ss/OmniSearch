@@ -38,10 +38,13 @@ flowchart TD
 
 | 入口 | 主要职责 | 适合从这里追踪的问题 |
 |---|---|---|
-| [main.rs](../src/main.rs) | 启动、单实例、装配引擎和窗口 | 软件启动后创建了什么 |
+| [main.rs](../src/main.rs) | 启动、单实例等待与错误提示、装配引擎和窗口 | 软件启动后创建了什么 |
+| [lifecycle.rs](../src/lifecycle.rs) | 单实例锁 `SingleInstanceGuard`/`SingleInstanceSlot`、统一退出/迁移/更新生命周期门控 `AppLifecycle` | 退出去重、迁移与更新互斥、插件忙门控、锁交接 |
+| [storage.rs](../src/storage.rs) | 数据目录解析与 SQLite Backup 迁移核心，配 `storage/paths.rs` 与 `storage/presenter.rs` | 数据目录切换、迁回默认目录、WAL 迁移与进度展示 |
+| [update.rs](../src/update.rs) | 发布校验门面，配 `update/installer.rs`（替换与监护恢复）和 `update/strategy.rs`（显式更新状态机） | 自动更新策略、EXE 替换、崩溃/超时回滚与独立恢复 |
 | [config.rs](../src/config.rs) | 用户配置、默认值、迁移与 `.bak` 容错 | 某个设置如何保存与兼容旧版 |
 | [model.rs](../src/model.rs) | 查询意图、统一命中、索引状态与事件类型 | 模块之间传递什么数据 |
-| [platform/renderer.rs](../src/platform/renderer.rs) | winit 事件循环、egui 绘制和 Windows 分层窗口合成 | 透明区域变黑、窗口重绘与尺寸变化 |
+| [platform/renderer.rs](../src/platform/renderer.rs) | winit 事件循环、`FrameOutcome` 实际帧提交追踪、定时唤醒和 Windows 分层窗口合成 | 透明区域变黑、首帧确认、隐藏窗口后台唤醒 |
 | [ui/app/mod.rs](../src/ui/app/mod.rs) | `OmniSearchApp` 主入口、`render` 与 `update` | 主帧循环如何衔接各 UI 子模块 |
 | [ui/app/state.rs](../src/ui/app/state.rs) | 布局常量、延迟统计 `SearchLatency`、`WindowState`、模式状态 | UI 状态与模式切换 |
 | [ui/app/search_bar.rs](../src/ui/app/search_bar.rs) | 搜索框、模式标签栏、目录限定胶囊、拖拽区 | 搜索输入与标签切换交互 |
@@ -49,7 +52,7 @@ flowchart TD
 | [ui/app/window.rs](../src/ui/app/window.rs) | 窗口显隐、置顶钉住、尺寸缩放、位置记忆与失焦隐藏 | 置顶、拖拽与多屏适配问题 |
 | [ui/app/events.rs](../src/ui/app/events.rs) | 热键、托盘、搜索触发、打开/定位/复制路径动作 | 交互事件如何驱动引擎 |
 | [ui/app/shortcuts.rs](../src/ui/app/shortcuts.rs) | 快捷键（Esc/Tab/Ctrl+K/方向键等）与快捷操作弹窗 | 快捷键冲突与历史查询 |
-| [ui/app/settings.rs](../src/ui/app/settings.rs) | 设置页框架及 `settings/appearance.rs`、`settings/plugins.rs` | 设置页与插件配置 |
+| [ui/app/settings.rs](../src/ui/app/settings.rs) | 设置页框架及 `settings/{appearance,plugins,storage,updates}.rs` | 设置页展示与操作转发（不含退出/安装策略） |
 | [engine/coordinator.rs](../src/engine/coordinator.rs) | `request_id` 取消控制、文件名/正文后台线程与 `ProviderRegistry` 调度 | 异步调度与防抖 |
 | [engine/search_session.rs](../src/engine/search_session.rs) | 搜索请求生命周期、事件回收、过期丢弃、CLIP 跟进与自动刷新 | 输入到结果的完整状态流转 |
 | [engine/query_parser.rs](../src/engine/query_parser.rs) | 前缀解析（`/`、`f:`、`app:`、`img:`、`ext:`）与推荐判定 | 查询模式与扩展名过滤 |
@@ -172,7 +175,28 @@ stateDiagram-v2
 - `window.rs`：原生 HWND、置顶钉住、动态窗口尺寸、多屏边界钳位、位置防抖持久化与失焦隐藏保护。
 - `events.rs`：搜索刷新、事件排空、系统热键/托盘指令、打开/定位/复制路径与后台刷新。
 - `shortcuts.rs`：全局键盘导航、历史查询、多选标记、快捷操作弹窗与健康检查轮询。
-- `settings.rs` + `settings/appearance.rs` + `settings/plugins.rs`：8 个设置分页及外观主题色、图片插件设置。
+- `settings.rs` + `settings/appearance.rs` + `settings/plugins.rs` + `settings/storage.rs` + `settings/updates.rs`：8 个设置分页及外观主题色、图片插件、数据目录与更新设置子视图。数据目录与更新设置只展示状态与转发用户操作，不直接退出进程或维护安装倒计时。
+
+### 依赖方向与核心边界
+
+- **单向路径依赖**：`storage/paths.rs` 集中定义默认数据目录、自定义目录与旧版 Chinese-CLIP 向量库相对路径；`plugins/chinese_clip` 单向依赖 `storage::vectors_for_db()` 与 `storage::CLIP_PLUGIN_RELATIVE_DIR`，消除存储层与插件层互相调用。
+- **迁移业务与展示分离**：`storage.rs` 仅产出结构化 `MigrationEvent`（准备、按页复制、校验、切换、清理、完成），由 `storage/presenter.rs` 翻译为中文文案并驱动 Windows 原生 `IProgressDialog`；窗口初始化失败时自动降级记录备用提示并完成迁移。
+- **渲染层与更新层解耦**：`platform/renderer.rs` 仅报告 `FrameOutcome`（`Presented` / `SkippedResize` / `SkippedZeroSize`）并在隐藏状态下执行定时后台唤醒，不再直接清理更新备份。仅当 `StartupReadinessTracker` 观察到首次 `FrameOutcome::Presented` 后，才回调应用层完成更新确认。
+
+### 统一退出、重启交接与更新恢复流程
+
+设置页退出、托盘菜单退出、数据目录迁移重启和自动/手动更新安装全部汇入 `OmniSearchApp::request_shutdown()` 与 `AppLifecycle`，不再在任何路径调用 `std::process::exit`：
+
+1. **前置门控**：对重复请求去重，互斥迁移与更新；停止服务前检查 RapidOCR / Chinese-CLIP 安装或卸载状态（自动更新等待完成后重新核对条件，手动更新/迁移/退出给出明确提示）；一旦进入关停状态，设置页（含插件页）立即禁止发起新的安装、卸载或重扫操作。关闭窗口（`CloseRequested`）仍保持收起到托盘。
+2. **后台有序停止与统一截止时间**：生命周期编排与恢复决策由 `lifecycle.rs` 统一管理并在后台线程执行，全部阶段共享同一个 6 秒硬性截止时间（含数据库锁等待 `try_lock_until` 与可选 WAL 截断超时控制，不强杀持锁线程；所有线程 `join()` 均核验是否异常 panic）：取消搜索并回收搜索线程 → 停止 `LocalIndexEngine` 扫描与文件监听 → 停止 `FtsIndexEngine` 接新任务并经 Windows Job Object 立即终止回收在途 OCR/CLIP 子进程树 → 等待提取工作线程退出并关闭写入通道 → 等待批量写入线程刷盘提交 → 在剩余预算内执行可选的 `PRAGMA wal_checkpoint(TRUNCATE)`（若受外部读事务阻塞或剩余时间不足则跳过截断而保留已提交 WAL 数据）并显式释放 `index.db` 与 `usage.db` 连接 → 停止热键钩子与托盘线程。
+3. **安全准入、单实例锁交接与原地恢复**：
+   - **单实例锁严格校验**：`CreateMutexW` 返回空句柄等系统错误与“已有实例运行”分开处理；系统错误立即失败并提示，绝不包装成持锁成功，启动、重获与回滚失败时均禁止打开数据库。
+   - **安全准入**：`ShutdownReport::is_engine_clean()`（覆盖搜索/扫描/提取线程、写入刷盘与写线程零 panic、零写入错误、主索引库与使用记录库关闭、CLIP 停止）作为启动数据目录迁移或更新替换的硬性准入条件；任何一项未满足时中止迁移/更新且不释放单实例锁。
+   - **持锁与引擎恢复校验**：无论迁移启动失败、更新替换失败还是崩溃/超时回滚，只有确认单实例锁仍在当前进程手中且重建引擎成功，才允许回到运行态；若锁已被其他实例占用或引擎重建失败，则直接提示并退出，杜绝并发双写。
+   - **三类更新交接与恢复路径**：
+     - **新协议监护更新**（`--restart-update <dir> --ready-signal <path> --ready-token <token>`）：`update/installer.rs` 写入 `new.exe`、`recover.cmd` 与 `state.json` 后连续执行 `rename(target → previous)` 与 `rename(new → target)`。新进程在首帧实际提交（`FrameOutcome::Presented`，后台模式离屏提交且不弹出搜索框）后，必须先完整核验暂存目录身份、未损坏的 `state.json` 归属、目标程序路径、令牌及固定信号路径 `<staging_dir>/ready.signal`，全部通过后才写入信号、更新 `Confirmed` 并在旧进程退出释放 `previous.exe` 映射后按白名单清理；任一校验或信号写入失败均保留备份与记录。若新进程启动失败、立即崩溃或确认超时，旧进程自动回滚并核验重新持锁。
+     - **旧协议兼容交接**（v0.3.1 仅传 `--restart-update <dir>` 且无 `state.json`）：核验暂存目录身份后直接按白名单清理 `previous.exe` 与空目录；若目录中存在 `state.json`，仍强制校验记录归属与目标路径。
+     - **独立恢复入口**：程序化入口 `--recover-update <staging_dir>` 严格核验暂存目录身份与未损坏的 `state.json` 归属，拒绝触碰无关目录、损坏记录或路径不匹配的目录；随本轮生成的纯 ASCII Base64 批处理脚本 `recover.cmd` 面向用户手动应急恢复，在 CP 936 中文与空格路径下无损还原且不依赖 `state.json`（重复执行幂等）。
 
 ### Windows 窗口透明度
 
@@ -191,7 +215,7 @@ stateDiagram-v2
 | 高速 | 6 | 4 |
 | 极速 | 8 | 6 |
 
-下表列出默认位置。[storage.rs](../src/storage.rs) 在取得单实例锁后、启动索引线程前解析数据目录。迁移通过 SQLite 备份接口读取已提交的 WAL 数据，校验新库后原子替换默认目录下的 `data-dir.json`。配置、主索引、使用记录和图片向量库跟随新位置，插件运行环境和模型保留原位。
+下表列出默认位置。[storage.rs](../src/storage.rs) 在取得单实例锁后、启动索引线程前解析数据目录。迁移前先校验目标磁盘可用空间与同名冲突，通过 SQLite 备份接口读取已提交的 WAL 数据，校验新库后原子替换默认目录下的 `data-dir.json`（迁回默认目录时删除该定位文件以恢复首次安装建库行为，并兼容历史自指定位文件）。配置、主索引、使用记录和图片向量库跟随新位置，插件运行环境和模型保留原位。
 
 | 本地路径 | 内容 |
 |---|---|

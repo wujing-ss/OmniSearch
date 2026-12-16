@@ -3,8 +3,8 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CAPACITY: usize = 2000;
 const DAY: u64 = 86_400;
@@ -101,7 +101,7 @@ impl Ranking {
 }
 
 struct State {
-    conn: Connection,
+    conn: Option<Connection>,
     enabled: bool,
     ranking: Arc<Ranking>,
 }
@@ -154,10 +154,41 @@ impl Usage {
         }
         drop(stmt);
         Ok(Self(Mutex::new(State {
-            conn,
+            conn: Some(conn),
             enabled,
             ranking: Arc::new(ranking),
         })))
+    }
+
+    pub fn close_until(&self, deadline: Instant) -> bool {
+        loop {
+            match self.0.try_lock() {
+                Ok(mut state) => {
+                    if let Some(conn) = state.conn.take() {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining >= Duration::from_millis(40) {
+                            let cp_timeout = (remaining / 4).min(Duration::from_millis(100));
+                            let _ = conn.busy_timeout(cp_timeout);
+                            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                        }
+                        drop(conn);
+                    }
+                    return true;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+                Err(TryLockError::Poisoned(_)) => return false,
+            }
+        }
     }
 
     pub fn snapshot(&self) -> Arc<Ranking> {
@@ -175,16 +206,22 @@ impl Usage {
 
     pub fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
         let mut state = self.0.lock().unwrap();
-        state
+        let conn = state
             .conn
-            .execute("UPDATE preference SET enabled=?1 WHERE id=1", [enabled])?;
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("使用记录数据库已关闭"))?;
+        conn.execute("UPDATE preference SET enabled=?1 WHERE id=1", [enabled])?;
         state.enabled = enabled;
         Ok(())
     }
 
     pub fn clear(&self) -> anyhow::Result<()> {
         let mut state = self.0.lock().unwrap();
-        let tx = state.conn.transaction()?;
+        let conn = state
+            .conn
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("使用记录数据库已关闭"))?;
+        let tx = conn.transaction()?;
         tx.execute_batch("DELETE FROM usage; DELETE FROM choices;")?;
         tx.commit()?;
         state.ranking = Arc::default();
@@ -217,23 +254,29 @@ impl Usage {
         } else {
             None
         };
-        let tx = state.conn.transaction()?;
-        if let Some(v) = &victim {
-            tx.execute("DELETE FROM usage WHERE path=?1", [v.to_str()])?;
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO usage(path,opens,last) VALUES(?1,?2,?3)",
-            params![text, stat.opens, stat.last],
-        )?;
         let q = super::apps::compact(keyword);
         let learn = !q.is_empty() && q.len() <= 100;
         let mut evicted = None;
-        if learn {
-            tx.execute("INSERT INTO choices VALUES(?1,?2,1,?3) ON CONFLICT(q,path) DO UPDATE SET n=min(n+1,5),stamp=excluded.stamp",params![q,text,stat.last])?;
-            use rusqlite::OptionalExtension;
-            evicted=tx.query_row("DELETE FROM choices WHERE rowid IN (SELECT rowid FROM choices ORDER BY stamp DESC,rowid DESC LIMIT 1 OFFSET 512) RETURNING q,path",[],|r|Ok((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?)))).optional()?;
+        {
+            let conn = state
+                .conn
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("使用记录数据库已关闭"))?;
+            let tx = conn.transaction()?;
+            if let Some(v) = &victim {
+                tx.execute("DELETE FROM usage WHERE path=?1", [v.to_str()])?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO usage(path,opens,last) VALUES(?1,?2,?3)",
+                params![text, stat.opens, stat.last],
+            )?;
+            if learn {
+                tx.execute("INSERT INTO choices VALUES(?1,?2,1,?3) ON CONFLICT(q,path) DO UPDATE SET n=min(n+1,5),stamp=excluded.stamp",params![q,text,stat.last])?;
+                use rusqlite::OptionalExtension;
+                evicted=tx.query_row("DELETE FROM choices WHERE rowid IN (SELECT rowid FROM choices ORDER BY stamp DESC,rowid DESC LIMIT 1 OFFSET 512) RETURNING q,path",[],|r|Ok((r.get::<_,String>(0)?,PathBuf::from(r.get::<_,String>(1)?)))).optional()?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         let ranking = Arc::make_mut(&mut state.ranking);
         if learn {
             let count = ranking

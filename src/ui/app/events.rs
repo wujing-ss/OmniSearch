@@ -52,11 +52,20 @@ impl OmniSearchApp {
 
     pub(super) fn handle_tray_commands(&mut self, ctx: &egui::Context) {
         while let Ok(cmd) = self.tray_rx.try_recv() {
+            self.pending_tray.push_back(cmd);
+        }
+        while let Some(cmd) = self.pending_tray.pop_front() {
             match cmd {
-                TrayCommand::ToggleWindow => self.toggle_window(ctx),
+                TrayCommand::ToggleWindow => {
+                    if !self.is_shutting_down() {
+                        self.toggle_window(ctx);
+                    }
+                }
                 TrayCommand::OpenSettings => {
-                    self.open_settings();
-                    self.show_window(ctx);
+                    if !self.is_shutting_down() {
+                        self.open_settings();
+                        self.show_window(ctx);
+                    }
                 }
                 TrayCommand::ToggleAutostart(next) => {
                     self.autostart_enabled = next;
@@ -65,6 +74,9 @@ impl OmniSearchApp {
                     } else {
                         "已关闭开机自动启动"
                     });
+                }
+                TrayCommand::Quit => {
+                    self.request_shutdown(ShutdownRequest::Exit);
                 }
             }
         }
