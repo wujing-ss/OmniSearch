@@ -674,6 +674,49 @@ impl OmniSearchApp {
         if toggle(
             ui,
             palette,
+            "自动更新",
+            "启动时及每 24 小时检查，收起后安装",
+            &mut self.config.auto_update,
+        ) {
+            if let Err(e) = self.config.save() {
+                self.config.auto_update = !self.config.auto_update;
+                self.set_toast(format!("保存设置失败：{e}"));
+            } else {
+                self.updater.reset();
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("当前版本 v{}", crate::update::VERSION))
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            if self.updater.ready() {
+                let busy = self.image_search.installing();
+                if ui
+                    .add_enabled(!busy, egui::Button::new("立即安装并重启"))
+                    .clicked()
+                {
+                    self.install_update();
+                }
+                if busy {
+                    ui.label("请等待插件操作完成");
+                }
+            } else if self.updater.busy() {
+                ui.spinner();
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            } else if ui.button("检查并下载更新").clicked() {
+                self.updater.check();
+            }
+            ui.label(
+                RichText::new(self.updater.status())
+                    .size(12.5)
+                    .color(palette.text),
+            );
+        });
+        if toggle(
+            ui,
+            palette,
             "空搜索推荐",
             "唤起时展示最多 4 个收藏或常用应用",
             &mut self.config.suggest_apps,

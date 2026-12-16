@@ -24,6 +24,14 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check release tag matches the updater version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'omnisearch').version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Expected tag v$version" }
+
       - name: Build release binary
         run: cargo build --release --locked
 

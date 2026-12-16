@@ -44,6 +44,7 @@ pub fn run(
         init: Some(move |events: &ActiveEventLoop| {
             let mut desktop = Desktop::new(events, viewport, proxy, create)?;
             desktop.draw()?;
+            crate::update::finish_restart();
             if show {
                 desktop.window.set_visible(true);
                 desktop.window.focus_window();
@@ -248,18 +249,18 @@ impl<F: FnOnce(&ActiveEventLoop) -> Result<Desktop>> ApplicationHandler<UserEven
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let update_at = self.desktop.as_mut().and_then(|d| d.app.poll_updates());
         // A hidden HWND won't get WM_PAINT. Always let the loop sleep after
         // requesting a redraw, until a timer or a hotkey/tray event wakes it.
         if let Some(next) = self.next {
-            if next > Instant::now() {
-                events.set_control_flow(ControlFlow::WaitUntil(next));
-                return;
-            }
-            self.next = None;
-            if let Some(d) = &self.desktop {
-                d.window.request_redraw();
+            if next <= Instant::now() {
+                self.next = None;
+                if let Some(d) = &self.desktop {
+                    d.window.request_redraw();
+                }
             }
         }
-        events.set_control_flow(ControlFlow::Wait);
+        let next = self.next.into_iter().chain(update_at).min();
+        events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

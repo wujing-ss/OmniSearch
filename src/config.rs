@@ -169,6 +169,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub auto_update: bool,
+    #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
 }
 
@@ -306,6 +308,7 @@ impl Default for AppConfig {
             all_drives_migrated: true,
             content_types: ContentFileTypes::default(),
             pinned: false,
+            auto_update: false,
             window_pos: None,
         }
     }
@@ -487,6 +490,7 @@ mod tests {
             all_drives_migrated: false,
             content_types: ContentFileTypes::default(),
             pinned: false,
+            auto_update: false,
             window_pos: None,
         };
 
@@ -528,12 +532,14 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(legacy_json).expect("legacy json parses");
         assert_eq!(parsed.indexing, IndexPolicy::default());
         assert!(!parsed.pinned);
+        assert!(!parsed.auto_update);
         assert_eq!(parsed.glow_color, default_glow_color());
         assert_eq!(parsed.window_pos, None);
 
         let mut updated = parsed;
         updated.glow_color = [215, 177, 252];
         updated.pinned = true;
+        updated.auto_update = true;
         updated.indexing = IndexPolicy {
             speed: IndexSpeed::Turbo,
             adaptive: false,
@@ -542,6 +548,7 @@ mod tests {
         let round_trip: AppConfig =
             serde_json::from_str(&serde_json::to_string(&updated).unwrap()).unwrap();
         assert!(round_trip.pinned);
+        assert!(round_trip.auto_update);
         assert_eq!(round_trip.indexing, updated.indexing);
         assert_eq!(round_trip.glow_color, [215, 177, 252]);
         assert_eq!(round_trip.window_pos, Some([320.0, 140.0]));

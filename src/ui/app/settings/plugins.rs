@@ -10,6 +10,15 @@ pub(in crate::ui::app) struct ImageSearchPlugin {
 }
 
 impl ImageSearchPlugin {
+    pub(in crate::ui::app) fn installing(&mut self) -> bool {
+        [PluginId::RapidOcr, PluginId::ChineseClip]
+            .into_iter()
+            .any(|id| {
+                self.manager.poll(id);
+                self.manager.is_busy(id)
+            })
+    }
+
     fn uninstall(&mut self, ui: &mut Ui) -> bool {
         if self.manager.is_busy(PluginId::RapidOcr) {
             return false;

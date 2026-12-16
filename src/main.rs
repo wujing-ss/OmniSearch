@@ -10,6 +10,7 @@ mod platform;
 mod plugins;
 mod storage;
 mod ui;
+mod update;
 
 use crate::config::AppConfig;
 use crate::engine::coordinator::Coordinator;
@@ -89,18 +90,15 @@ fn load_chinese_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|s| s == "--ocr-worker")
-    {
+    let arg = std::env::args_os().nth(1);
+    let mode = arg.as_deref().and_then(|s| s.to_str());
+    if mode == Some("--ocr-worker") {
         ocr::worker();
         return Ok(());
     }
-    let restarting = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--restart-storage");
+    let restarting = mode == Some("--restart-storage");
     let mut guard = SingleInstanceGuard::acquire();
-    if restarting {
+    if restarting || mode == Some("--restart-update") {
         for _ in 0..200 {
             if guard.is_some() {
                 break;
@@ -121,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = AppConfig::load();
     let start_hidden =
-        std::env::args().any(|a| a == "--background" || a == "--minimized") && !config.pinned;
+        std::env::args_os().any(|a| a == "--background" || a == "--minimized") && !config.pinned;
 
     let viewport = egui::ViewportBuilder::default()
         .with_decorations(false)

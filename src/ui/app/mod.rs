@@ -48,6 +48,8 @@ pub struct OmniSearchApp {
     is_visible_shared: Arc<AtomicBool>,
     quitting: bool,
     autostart_enabled: bool,
+    updater: crate::update::Updater,
+    install_after: Option<Instant>,
 
     tools: shortcuts::Tools,
     filter_override: QueryIntent,
@@ -111,6 +113,8 @@ impl OmniSearchApp {
             app_hwnd,
             is_visible_shared,
             quitting: false,
+            updater: Default::default(),
+            install_after: None,
             autostart_enabled: autostart::is_autostart_enabled(),
             tools: Default::default(),
             filter_override: QueryIntent::Blended,
@@ -137,6 +141,35 @@ impl OmniSearchApp {
             image_search: Default::default(),
             new_exclude_input: String::new(),
             toast: None,
+        }
+    }
+
+    pub(crate) fn poll_updates(&mut self) -> Option<Instant> {
+        let next = self.updater.poll(self.config.auto_update);
+        if !self.config.auto_update || self.window.window_visible || !self.updater.ready() {
+            self.install_after = None;
+            return next;
+        }
+        let now = Instant::now();
+        let deadline = *self
+            .install_after
+            .get_or_insert(now + Duration::from_secs(5));
+        if deadline > now {
+            return Some(deadline);
+        }
+        if self.image_search.installing() {
+            self.install_after = Some(now + Duration::from_secs(10));
+            return self.install_after;
+        }
+        self.install_update();
+        self.install_after = None;
+        self.updater.poll(self.config.auto_update)
+    }
+
+    fn install_update(&mut self) {
+        if self.updater.install(!self.window.window_visible) {
+            self.tray_handle.shutdown();
+            std::process::exit(0);
         }
     }
 

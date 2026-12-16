@@ -38,7 +38,8 @@
 
 1. 从 [Releases](https://github.com/wujing-ss/OmniSearch/releases/latest) 下载 **Windows x64 ZIP**，解压后运行 `omnisearch.exe`。基础搜索无需 Python。
 2. 双击 <kbd>Ctrl</kbd> 唤起搜索框。首次启动会在后台扫描本地固定磁盘，可在 **设置 → 索引范围** 选择要搜索的目录。
-3. 选中文件夹，按 <kbd>Tab</kbd> 在里面搜索。按 <kbd>Alt</kbd> + <kbd>P</kbd> 预览文件，按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 定位到所在目录。
+3. 可在 **设置 → 通用设置 → 自动更新** 开启后台更新。默认关闭，也可以手动检查。
+4. 选中文件夹，按 <kbd>Tab</kbd> 在里面搜索。按 <kbd>Alt</kbd> + <kbd>P</kbd> 预览文件，按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 定位到所在目录。
 
 <details>
 <summary><strong>更多键盘操作</strong></summary>
