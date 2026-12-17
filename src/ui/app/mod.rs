@@ -165,6 +165,33 @@ impl OmniSearchApp {
         crate::update::finish_restart();
     }
 
+    pub(crate) fn is_window_visible(&self) -> bool {
+        self.window.window_visible
+    }
+
+    pub(crate) fn is_pinned(&self) -> bool {
+        self.config.pinned
+    }
+
+    pub(crate) fn begin_reveal(&mut self) {
+        self.window.reveal = state::RevealAnimation::PendingShow;
+    }
+
+    pub(crate) fn on_native_window_shown(&mut self) {
+        self.window.pending_focus = false;
+        if self.window.reveal.is_pending_show() {
+            self.window.reveal.start_now(Instant::now());
+        }
+    }
+
+    pub(crate) fn take_focus_request(&mut self) -> bool {
+        std::mem::take(&mut self.window.pending_focus)
+    }
+
+    pub(crate) fn present_alpha(&mut self) -> (u8, Option<Instant>) {
+        self.window.reveal.present_alpha(Instant::now())
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.lifecycle.is_busy()
     }
@@ -364,7 +391,8 @@ impl OmniSearchApp {
                 if self.tools.popup.is_some() {
                     ui.disable();
                 }
-                let outer = ui.max_rect().shrink(SHADOW_PAD);
+                let lift = self.window.reveal.lift_offset(Instant::now());
+                let outer = ui.max_rect().shrink(SHADOW_PAD).translate(vec2(0., lift));
                 let width = ui.max_rect().width();
                 let inset = ((width - 632.) * 0.5).clamp(24., 49.);
                 let tight = ui.max_rect().height() > COMPACT_HEIGHT + 1.
@@ -374,15 +402,17 @@ impl OmniSearchApp {
                 } else {
                     (SEARCH_TOP, HEADER_HEIGHT, RESULTS_TOP, RESULTS_BOTTOM)
                 };
-                let header =
-                    Rect::from_min_size(pos2(inset, top), vec2(width - 2. * inset, height));
+                let header = Rect::from_min_size(
+                    pos2(inset, top + lift),
+                    vec2(width - 2. * inset, height),
+                );
                 let results = Rect::from_min_max(
-                    pos2(inset, list_top),
-                    pos2(width - inset, ui.max_rect().bottom() - bottom),
+                    pos2(inset, list_top + lift),
+                    pos2(width - inset, ui.max_rect().bottom() - bottom + lift),
                 );
                 self.drag_area(
                     ui,
-                    Rect::from_min_max(outer.min, pos2(outer.right(), top)),
+                    Rect::from_min_max(outer.min, pos2(outer.right(), top + lift)),
                     "drag_background",
                 );
                 let p = ui.painter();
@@ -412,8 +442,13 @@ impl OmniSearchApp {
                 // Submit the size request in the same frame as the input change.
                 self.resize(ctx);
                 let visible = self.show_results();
+                let reveal_time = if self.window.reveal.is_pending_show() {
+                    0.0
+                } else {
+                    0.12
+                };
                 let reveal =
-                    ctx.animate_bool_with_time(ui.id().with("results-reveal"), visible, 0.12);
+                    ctx.animate_bool_with_time(ui.id().with("results-reveal"), visible, reveal_time);
                 if !visible || results.height() < FOOTER_HEIGHT + 50. {
                     return;
                 }
@@ -776,7 +811,33 @@ mod tests {
 
     #[test]
     fn escape_hides_pinned_search_and_wake_restores_topmost() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED,
+            WS_EX_TOPMOST, WS_POPUP,
+        };
+
         let (mut app, ctx, db) = test_app("pin");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                8,
+                8,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        platform_window::configure_layered_window(hwnd as isize);
+        app.app_hwnd.store(hwnd as isize, Ordering::SeqCst);
+
         app.show_settings = true;
         app.query_text = "report".into();
         let escape =
@@ -786,17 +847,68 @@ mod tests {
         escape(&mut app);
         assert!(!app.window.window_visible && app.config.pinned && app.query_text.is_empty());
         assert!(!app.is_visible_shared.load(Ordering::SeqCst));
+
+        // Simulate topmost being cleared externally before wake.
+        platform_window::set_window_topmost(hwnd as isize, false);
         let output = ctx.run(Default::default(), |ctx| app.show_window(ctx));
         assert!(app.window.window_visible && app.config.pinned);
-        assert!(output.viewport_output[&egui::ViewportId::ROOT]
+        assert!(app.window.reveal.is_pending_show());
+        assert_eq!(app.present_alpha(), (0, None));
+        // Must not emit winit commands that overwrite GWL_EXSTYLE and strip WS_EX_LAYERED.
+        assert!(!output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .iter()
             .any(|cmd| matches!(
                 cmd,
-                egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)
+                egui::ViewportCommand::Visible(_)
+                    | egui::ViewportCommand::WindowLevel(_)
+                    | egui::ViewportCommand::Minimized(_)
             )));
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 };
+        assert_ne!(ex & WS_EX_TOPMOST, 0, "pinned wake must restore topmost");
+        assert_ne!(
+            ex & WS_EX_LAYERED,
+            0,
+            "pinned wake must preserve WS_EX_LAYERED"
+        );
+
+        app.on_native_window_shown();
+        let (first_visible_alpha, next_frame) = app.present_alpha();
+        assert!(
+            (1..255).contains(&first_visible_alpha) && next_frame.is_some(),
+            "first visible frame should ease in smoothly, got alpha={first_visible_alpha}"
+        );
+        // Re-focusing an already visible window must not restart the reveal animation.
+        app.window.reveal = state::RevealAnimation::Idle;
+        app.show_window(&ctx);
+        assert_eq!(app.present_alpha(), (255, None));
+        assert!(app.take_focus_request());
+
+        unsafe { DestroyWindow(hwnd) };
         drop(app);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn reveal_animation_eases_monotonically_to_full_opacity() {
+        let mut reveal = state::RevealAnimation::PendingShow;
+        let t0 = Instant::now();
+        assert_eq!(reveal.present_alpha(t0), (0, None));
+        assert_eq!(reveal.lift_offset(t0), state::REVEAL_LIFT_PX);
+
+        reveal.start_now(t0);
+        let (a0, next0) = reveal.present_alpha(t0);
+        let (a_mid, next_mid) = reveal.present_alpha(t0 + Duration::from_millis(50));
+        let (a_end, next_end) = reveal.present_alpha(t0 + state::REVEAL_DURATION);
+        assert!(a0 > 0 && a0 < a_mid && a_mid < 255);
+        assert_eq!(next0, Some(t0 + state::REVEAL_FRAME_INTERVAL));
+        assert_eq!(
+            next_mid,
+            Some(t0 + Duration::from_millis(50) + state::REVEAL_FRAME_INTERVAL)
+        );
+        assert_eq!((a_end, next_end), (255, None));
+        assert_eq!(reveal, state::RevealAnimation::Idle);
+        assert_eq!(reveal.lift_offset(t0 + state::REVEAL_DURATION), 0.0);
     }
 
     #[test]

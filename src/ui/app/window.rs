@@ -69,19 +69,23 @@ impl OmniSearchApp {
         self.clear_search_state();
         self.icon_cache.trim();
         self.window.window_visible = false;
+        self.window.pending_focus = false;
+        self.window.reveal = state::RevealAnimation::Idle;
         self.is_visible_shared.store(false, Ordering::SeqCst);
         self.window.was_focused = false;
         self.show_settings = false;
+        // Hide natively before resetting size/position and avoid ViewportCommand::Visible(false),
+        // because winit's set_visible rewrites GWL_EXSTYLE and strips WS_EX_LAYERED.
+        platform_window::hide_native_window(self.ensure_hwnd());
         self.window.current_size =
             window_size(false, false, ctx.input(|i| i.viewport().monitor_size));
         self.restore_position(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.window.current_size));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        platform_window::hide_native_window(self.ensure_hwnd());
         self.coordinator.release_idle_pages();
     }
 
     pub(super) fn show_window(&mut self, ctx: &egui::Context) {
+        let was_visible = self.window.window_visible;
         self.apps.refresh(ctx, &self.config);
         self.window.window_visible = true;
         if self.suggesting() {
@@ -90,13 +94,11 @@ impl OmniSearchApp {
         self.is_visible_shared.store(true, Ordering::SeqCst);
         self.window.last_shown_at = Instant::now();
         self.window.focus_search_box = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        platform_window::wake_and_focus_window(self.ensure_hwnd());
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-            platform_window::window_level(self.config.pinned),
-        ));
+        self.window.pending_focus = true;
+        if !was_visible {
+            self.window.reveal = state::RevealAnimation::PendingShow;
+        }
+        platform_window::set_window_topmost(self.ensure_hwnd(), self.config.pinned);
     }
 
     pub(super) fn toggle_window(&mut self, ctx: &egui::Context) {

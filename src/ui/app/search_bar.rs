@@ -64,10 +64,7 @@ impl OmniSearchApp {
         };
         if action(ui, "pin", pin, Glyph::Pin, pin_tip, self.config.pinned).clicked() {
             self.config.pinned = !self.config.pinned;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                    platform_window::window_level(self.config.pinned),
-                ));
+            platform_window::set_window_topmost(self.ensure_hwnd(), self.config.pinned);
             if let Err(err) = self.config.save() {
                 self.set_toast(format!("保存设置失败：{err}"));
             }
@@ -93,9 +90,14 @@ impl OmniSearchApp {
             .clone()
             .find(|t| t.0 == intent)
             .map_or(tab_width, |t| t.2);
+        let tab_time = if self.window.reveal.is_pending_show() {
+            0.0
+        } else {
+            0.14
+        };
         let slide = ui
             .ctx()
-            .animate_value_with_time(ui.id().with("active-tab"), target, 0.14);
+            .animate_value_with_time(ui.id().with("active-tab"), target, tab_time);
         let active = Rect::from_min_size(
             pos2(slide.clamp(x, track.right() - active_width - 3.), y - 16.),
             vec2(active_width, 32.),

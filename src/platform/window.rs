@@ -1,6 +1,6 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, SIZE};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
@@ -12,9 +12,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowTextW,
-    GetWindowThreadProcessId, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, ULW_ALPHA, WS_EX_LAYERED, WS_EX_TOPMOST,
+    GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WS_EX_LAYERED,
 };
 
 struct EnumState {
@@ -62,40 +62,96 @@ pub fn window_level(pinned: bool) -> egui::WindowLevel {
     }
 }
 
-pub(crate) fn wake_app_if_hidden(app_hwnd: &AtomicIsize, is_visible: &AtomicBool) {
-    let mut hwnd = app_hwnd.load(Ordering::SeqCst);
-    if hwnd == 0 {
-        hwnd = find_omnisearch_hwnd();
-        if hwnd != 0 {
-            app_hwnd.store(hwnd, Ordering::SeqCst);
-        }
-    }
-    if !is_visible.load(Ordering::SeqCst) {
-        wake_and_focus_window(hwnd);
-    }
-}
-
-pub fn wake_and_focus_window(hwnd_raw: isize) {
+pub fn configure_layered_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = hwnd_raw as HWND;
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
-        // Both the tray and hotkey can wake the HWND before egui processes the event.
-        // Only undo the temporary raise if the window wasn't already pinned.
-        if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
-            for level in [HWND_TOPMOST, HWND_NOTOPMOST] {
-                SetWindowPos(
-                    hwnd,
-                    level,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-            }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
+        }
+        // Disable DWM show/hide transition animations so they never fight or
+        // ghost against our own UpdateLayeredWindow reveal fade.
+        let disable: BOOL = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            (&disable as *const BOOL).cast::<c_void>(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+pub fn is_window_visible(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd_raw as HWND) != 0 }
+}
+
+/// Updates Z-order directly via SetWindowPos instead of winit's `set_window_level`,
+/// because winit rewrites GWL_EXSTYLE and strips WS_EX_LAYERED on every change.
+pub fn set_window_topmost(hwnd_raw: isize, pinned: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    let insert_after = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn show_and_focus_window(hwnd_raw: isize, pinned: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_LAYERED == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
+        }
+
+        let show_flag = if IsWindowVisible(hwnd) != 0 {
+            0
+        } else {
+            SWP_SHOWWINDOW
+        };
+        if pinned {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | show_flag,
+            );
+        } else {
+            // Momentarily raise to topmost then drop back to normal so Windows
+            // reliably brings an unpinned launcher above other windows without
+            // stripping WS_EX_LAYERED.
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | show_flag,
+            );
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
 
         let fg_hwnd = GetForegroundWindow();
@@ -116,6 +172,19 @@ pub fn wake_and_focus_window(hwnd_raw: isize) {
             AttachThreadInput(cur_tid, fg_tid, 0);
         }
     }
+}
+
+#[cfg(test)]
+pub fn wake_and_focus_window(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let pinned = unsafe {
+        GetWindowLongW(hwnd_raw as HWND, GWL_EXSTYLE) as u32
+            & windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST
+            != 0
+    };
+    show_and_focus_window(hwnd_raw, pinned);
 }
 
 pub fn set_current_thread_below_normal_priority() {
@@ -219,12 +288,14 @@ impl LayeredSurface {
     }
 
     /// Fills the cached bottom-up premultiplied BGRA buffer via `fill_bgra` and
-    /// commits it to `hwnd_raw` using `UpdateLayeredWindow(ULW_ALPHA)`.
+    /// commits it to `hwnd_raw` using `UpdateLayeredWindow(ULW_ALPHA)` with
+    /// hardware-composited `SourceConstantAlpha = alpha`.
     pub fn present_bgra(
         &mut self,
         hwnd_raw: isize,
         width: u32,
         height: u32,
+        alpha: u8,
         fill_bgra: impl FnOnce(&mut [u8]),
     ) -> bool {
         let Some(byte_len) = (width as usize)
@@ -244,8 +315,6 @@ impl LayeredSurface {
 
         let hwnd = hwnd_raw as HWND;
         unsafe {
-            // winit overwrites GWL_EXSTYLE when toggling visibility or window level,
-            // so re-assert WS_EX_LAYERED whenever it was cleared.
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             if ex & WS_EX_LAYERED == 0 {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
@@ -258,7 +327,7 @@ impl LayeredSurface {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             UpdateLayeredWindow(
@@ -301,7 +370,9 @@ pub fn hide_native_window(hwnd_raw: isize) {
 #[test]
 fn layered_surface_presents_and_resizes_on_native_window() {
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_TOPMOST, WS_POPUP,
+    };
 
     unsafe {
         let hwnd = CreateWindowExW(
@@ -320,18 +391,33 @@ fn layered_surface_presents_and_resizes_on_native_window() {
         );
         assert!(!hwnd.is_null());
         let mut surface = LayeredSurface::default();
-        assert!(surface.present_bgra(hwnd as isize, 8, 8, |buf| {
+        configure_layered_window(hwnd as isize);
+        assert!(surface.present_bgra(hwnd as isize, 8, 8, 255, |buf| {
             assert_eq!(buf.len(), 8 * 8 * 4);
             buf.fill(0);
         }));
         assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED, 0);
-        assert!(surface.present_bgra(hwnd as isize, 16, 12, |buf| {
+        // Switching topmost and showing/hiding via native helpers must preserve WS_EX_LAYERED.
+        set_window_topmost(hwnd as isize, true);
+        assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
+        assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED, 0);
+        show_and_focus_window(hwnd as isize, true);
+        assert!(is_window_visible(hwnd as isize));
+        assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
+        assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED, 0);
+        hide_native_window(hwnd as isize);
+        assert!(!is_window_visible(hwnd as isize));
+        assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED, 0);
+        set_window_topmost(hwnd as isize, false);
+        assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST, 0);
+        assert_ne!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED, 0);
+        assert!(surface.present_bgra(hwnd as isize, 16, 12, 128, |buf| {
             assert_eq!(buf.len(), 16 * 12 * 4);
             buf.fill(0);
         }));
-        assert!(!surface.present_bgra(0, 8, 8, |_| {}));
-        assert!(!surface.present_bgra(hwnd as isize, 0, 8, |_| {}));
-        assert!(!surface.present_bgra(hwnd as isize, u32::MAX, 8, |_| {}));
+        assert!(!surface.present_bgra(0, 8, 8, 255, |_| {}));
+        assert!(!surface.present_bgra(hwnd as isize, 0, 8, 255, |_| {}));
+        assert!(!surface.present_bgra(hwnd as isize, u32::MAX, 8, 255, |_| {}));
         drop(surface);
         DestroyWindow(hwnd);
     }

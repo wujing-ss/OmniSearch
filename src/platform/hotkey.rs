@@ -1,4 +1,3 @@
-use crate::platform::window;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -157,11 +156,12 @@ pub fn start_double_ctrl_hook(
         });
     }
 
-    // Dedicated non-hook thread wakes hidden Win32 window and notifies egui
+    // Dedicated non-hook thread wakes the main event loop via egui repaint;
+    // the renderer presents the freshly sized layered frame before showing the HWND.
+    let _ = (&app_hwnd, &is_visible);
     let dispatch_thread = thread::spawn(move || {
         while raw_rx.recv().is_ok() {
             let _ = tx.send(());
-            window::wake_app_if_hidden(&app_hwnd, &is_visible);
             egui_ctx.request_repaint();
         }
     });

@@ -28,6 +28,7 @@ pub enum FrameOutcome {
     Presented,
     SkippedResize,
     SkippedZeroSize,
+    SkippedHidden,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +89,9 @@ impl StartupReadinessTracker {
                 self.stage = StartupStage::Confirmed;
                 true
             }
-            FrameOutcome::SkippedResize | FrameOutcome::SkippedZeroSize => false,
+            FrameOutcome::SkippedResize
+            | FrameOutcome::SkippedZeroSize
+            | FrameOutcome::SkippedHidden => false,
         }
     }
 
@@ -132,8 +135,11 @@ pub(crate) fn run_with_hooks(
             move |events: &ActiveEventLoop, startup: &mut StartupReadinessTracker| {
                 let mut desktop = Desktop::new(events, viewport, proxy, create)?;
                 startup.mark_initialized();
+                if show {
+                    desktop.app.begin_reveal();
+                }
                 for _ in 0..3 {
-                    match desktop.draw()? {
+                    match desktop.draw_with_options(false)? {
                         FrameOutcome::Presented => {
                             if startup.record_draw(FrameOutcome::Presented) {
                                 desktop.app.on_first_frame_presented();
@@ -142,16 +148,10 @@ pub(crate) fn run_with_hooks(
                             break;
                         }
                         FrameOutcome::SkippedResize => {
-                            desktop
-                                .window
-                                .resize_surface(&desktop.surface, &desktop.context);
+                            desktop.sync_surface_size();
                         }
-                        FrameOutcome::SkippedZeroSize => break,
+                        FrameOutcome::SkippedZeroSize | FrameOutcome::SkippedHidden => break,
                     }
-                }
-                if show {
-                    desktop.window.set_visible(true);
-                    desktop.window.focus_window();
                 }
                 Ok(desktop)
             },
@@ -179,6 +179,8 @@ pub(crate) struct Desktop {
     egui: EguiGlow,
     layered: LayeredSurface,
     hwnd: isize,
+    surface_size: (u32, u32),
+    next_animation_at: Option<Instant>,
     context: PossiblyCurrentContext,
     surface: Surface<WindowSurface>,
     window: Window,
@@ -206,6 +208,8 @@ impl Desktop {
             return Err("expected a Windows HWND".into());
         };
         let hwnd = win32.hwnd.get();
+        super::window::configure_layered_window(hwnd);
+        let initial_size = window.inner_size();
         let display = config.display();
         let attrs = window.build_surface_attributes(Default::default())?;
         // The window outlives both the surface and its current context on this thread.
@@ -240,13 +244,47 @@ impl Desktop {
             egui,
             layered: LayeredSurface::default(),
             hwnd,
+            surface_size: (initial_size.width, initial_size.height),
+            next_animation_at: None,
             context,
             surface,
             window,
         })
     }
 
+    fn take_next_animation_at(&mut self) -> Option<Instant> {
+        self.next_animation_at.take()
+    }
+
+    fn sync_surface_size(&mut self) {
+        let size = self.window.inner_size();
+        let next = (size.width, size.height);
+        if next.0 > 0 && next.1 > 0 && self.surface_size != next {
+            self.window.resize_surface(&self.surface, &self.context);
+            self.surface_size = next;
+        }
+    }
+
+    fn sync_native_visibility(&mut self) {
+        let want_visible = self.app.is_window_visible();
+        let native_visible = super::window::is_window_visible(self.hwnd);
+        if want_visible && !native_visible {
+            super::window::show_and_focus_window(self.hwnd, self.app.is_pinned());
+            self.app.on_native_window_shown();
+            // Kick off the first visible reveal frame immediately so the window
+            // eases in smoothly without sitting transparent for an extra tick.
+            self.window.request_redraw();
+        } else if want_visible && self.app.take_focus_request() {
+            super::window::show_and_focus_window(self.hwnd, self.app.is_pinned());
+        }
+    }
+
+    #[allow(dead_code)]
     fn draw(&mut self) -> Result<FrameOutcome> {
+        self.draw_with_options(false)
+    }
+
+    fn draw_with_options(&mut self, skip_when_hidden: bool) -> Result<FrameOutcome> {
         let window = &self.window;
         let size = window.inner_size();
         let info = self
@@ -259,33 +297,46 @@ impl Desktop {
         egui_winit::update_viewport_info(info, &self.egui.egui_ctx, window, false);
         self.egui.run(window, |ctx| self.app.update(ctx));
 
+        let native_visible = super::window::is_window_visible(self.hwnd);
+        if skip_when_hidden && !self.app.is_window_visible() && !native_visible {
+            self.sync_surface_size();
+            return Ok(FrameOutcome::SkippedHidden);
+        }
+
         // Viewport commands may resize the HWND during run. Never publish the old
         // frame at that point: UpdateLayeredWindow would resize the window back.
-        if window.inner_size() != size {
-            window.request_redraw();
+        if self.window.inner_size() != size {
+            self.window.request_redraw();
             return Ok(FrameOutcome::SkippedResize);
         }
         let (w, h) = (size.width, size.height);
         if w == 0 || h == 0 {
             return Ok(FrameOutcome::SkippedZeroSize);
         }
+        self.sync_surface_size();
+        let (alpha, next_at) = self.app.present_alpha();
+        self.next_animation_at = next_at;
         self.egui.painter.clear([w, h], [0.; 4]);
-        self.egui.paint(window);
+        self.egui.paint(&self.window);
         let gl = self.egui.painter.gl();
-        if !self.layered.present_bgra(self.hwnd, w, h, |pixels| unsafe {
-            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            gl.read_pixels(
-                0,
-                0,
-                w as i32,
-                h as i32,
-                glow::BGRA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(pixels),
-            );
-        }) {
+        if !self
+            .layered
+            .present_bgra(self.hwnd, w, h, alpha, |pixels| unsafe {
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                gl.read_pixels(
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    glow::BGRA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(pixels),
+                );
+            })
+        {
             return Err(std::io::Error::last_os_error().into());
         }
+        self.sync_native_visibility();
         Ok(FrameOutcome::Presented)
     }
 }
@@ -324,10 +375,13 @@ impl<F: FnOnce(&ActiveEventLoop, &mut StartupReadinessTracker) -> Result<Desktop
         match event {
             WindowEvent::Destroyed => return events.exit(),
             WindowEvent::RedrawRequested => {
-                match d.draw() {
+                match d.draw_with_options(self.startup.is_confirmed()) {
                     Ok(outcome) => {
                         if self.startup.record_draw(outcome) {
                             d.app.on_first_frame_presented();
+                        }
+                        if let Some(at) = d.take_next_animation_at() {
+                            self.next = Some(self.next.map_or(at, |next| next.min(at)));
                         }
                     }
                     Err(err) => {
@@ -347,7 +401,7 @@ impl<F: FnOnce(&ActiveEventLoop, &mut StartupReadinessTracker) -> Result<Desktop
                     .events
                     .push(egui::ViewportEvent::Close);
             }
-            WindowEvent::Resized(_) => d.window.resize_surface(&d.surface, &d.context),
+            WindowEvent::Resized(_) => d.sync_surface_size(),
             _ => {}
         }
         if d.egui.on_window_event(&d.window, &event).repaint {
@@ -382,8 +436,8 @@ impl<F: FnOnce(&ActiveEventLoop, &mut StartupReadinessTracker) -> Result<Desktop
                 && !self.startup.is_confirmed()
                 && self.startup.allow_hidden_retry()
             {
-                d.window.resize_surface(&d.surface, &d.context);
-                match d.draw() {
+                d.sync_surface_size();
+                match d.draw_with_options(false) {
                     Ok(outcome) => {
                         if self.startup.record_draw(outcome) {
                             d.app.on_first_frame_presented();
@@ -402,13 +456,41 @@ impl<F: FnOnce(&ActiveEventLoop, &mut StartupReadinessTracker) -> Result<Desktop
                 events.exit();
                 return;
             }
-            // A hidden HWND won't get WM_PAINT. Always let the loop sleep after
-            // requesting a redraw, until a timer or a hotkey/tray event wakes it.
+            // A hidden HWND never receives WM_PAINT. Drive offscreen draws directly
+            // until the resized first frame is committed to UpdateLayeredWindow, then
+            // sync_native_visibility() shows and focuses the HWND with zero flicker.
             if let Some(next) = self.next {
                 if next <= Instant::now() {
                     self.next = None;
-                    d.window.request_redraw();
+                    if super::window::is_window_visible(d.hwnd) {
+                        d.window.request_redraw();
+                    } else {
+                        for _ in 0..3 {
+                            match d.draw_with_options(self.startup.is_confirmed()) {
+                                Ok(FrameOutcome::Presented) => {
+                                    if self.startup.record_draw(FrameOutcome::Presented) {
+                                        d.app.on_first_frame_presented();
+                                    }
+                                    break;
+                                }
+                                Ok(FrameOutcome::SkippedResize) => {
+                                    d.sync_surface_size();
+                                }
+                                Ok(
+                                    FrameOutcome::SkippedZeroSize | FrameOutcome::SkippedHidden,
+                                ) => break,
+                                Err(err) => {
+                                    self.error = Some(err);
+                                    events.exit();
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some(at) = d.take_next_animation_at() {
+                self.next = Some(self.next.map_or(at, |cur| cur.min(at)));
             }
             let next = self.next.into_iter().chain(tick.next_wake).min();
             events.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -433,6 +515,8 @@ mod tests {
         assert!(!tracker.record_draw(FrameOutcome::SkippedResize));
         assert_eq!(tracker.stage(), StartupStage::Initialized);
         assert!(!tracker.record_draw(FrameOutcome::SkippedZeroSize));
+        assert_eq!(tracker.stage(), StartupStage::Initialized);
+        assert!(!tracker.record_draw(FrameOutcome::SkippedHidden));
         assert_eq!(tracker.stage(), StartupStage::Initialized);
 
         assert!(tracker.record_draw(FrameOutcome::Presented));

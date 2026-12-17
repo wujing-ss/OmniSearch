@@ -1,4 +1,4 @@
-use crate::platform::{autostart, icon, window};
+use crate::platform::{autostart, icon};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -90,8 +90,6 @@ impl Drop for TrayHandleInner {
 struct TrayContext {
     tx: Sender<TrayCommand>,
     egui_ctx: egui::Context,
-    app_hwnd: Arc<AtomicIsize>,
-    is_visible: Arc<AtomicBool>,
     hicon: AtomicIsize,
 }
 
@@ -131,11 +129,10 @@ pub fn start_system_tray(
     is_visible: Arc<AtomicBool>,
 ) -> TrayHandle {
     let hicon_raw = icon::create_tray_hicon() as isize;
+    let _ = (&app_hwnd, &is_visible);
     let _ = TRAY_CTX.set(TrayContext {
         tx,
         egui_ctx,
-        app_hwnd,
-        is_visible,
         hicon: AtomicIsize::new(hicon_raw),
     });
     let (hwnd_tx, hwnd_rx) = mpsc::channel::<isize>();
@@ -242,12 +239,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let sent = match cmd {
             ID_TOGGLE => {
                 let _ = ctx.tx.send(TrayCommand::ToggleWindow);
-                window::wake_app_if_hidden(&ctx.app_hwnd, &ctx.is_visible);
                 true
             }
             ID_SETTINGS => {
                 let _ = ctx.tx.send(TrayCommand::OpenSettings);
-                window::wake_app_if_hidden(&ctx.app_hwnd, &ctx.is_visible);
                 true
             }
             ID_AUTOSTART => {
@@ -284,7 +279,6 @@ unsafe extern "system" fn tray_wnd_proc(
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     if let Some(ctx) = TRAY_CTX.get() {
                         let _ = ctx.tx.send(TrayCommand::ToggleWindow);
-                        window::wake_app_if_hidden(&ctx.app_hwnd, &ctx.is_visible);
                         ctx.egui_ctx.request_repaint();
                     }
                 }

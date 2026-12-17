@@ -13,6 +13,69 @@ pub const COMPACT_HEIGHT: f32 = HEADER_HEIGHT + 2. * SEARCH_TOP;
 pub const EXPANDED_HEIGHT: f32 = RESULTS_TOP + 422. + FOOTER_HEIGHT + RESULTS_BOTTOM;
 pub(super) const CARD_ROUNDING: f32 = 26.0;
 pub(super) const SEARCH_INPUT_ID: &str = "omnisearch_main_input";
+pub(super) const REVEAL_DURATION: Duration = Duration::from_millis(120);
+pub(super) const REVEAL_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+pub(super) const REVEAL_LIFT_PX: f32 = 6.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum RevealAnimation {
+    #[default]
+    Idle,
+    /// Preparing the freshly sized offscreen layered frame before showing the HWND.
+    PendingShow,
+    /// Native HWND is visible and smoothly easing alpha and vertical lift to rest.
+    Animating(Instant),
+}
+
+impl RevealAnimation {
+    fn ease_out_cubic(t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
+    }
+
+    pub(super) fn progress(self, now: Instant) -> f32 {
+        match self {
+            Self::Idle => 1.0,
+            Self::PendingShow => 0.0,
+            Self::Animating(started) => {
+                let t = now.saturating_duration_since(started).as_secs_f32()
+                    / REVEAL_DURATION.as_secs_f32();
+                Self::ease_out_cubic(t)
+            }
+        }
+    }
+
+    pub(super) fn lift_offset(self, now: Instant) -> f32 {
+        (1.0 - self.progress(now)) * REVEAL_LIFT_PX
+    }
+
+    pub(super) fn is_pending_show(self) -> bool {
+        matches!(self, Self::PendingShow)
+    }
+
+    pub(super) fn start_now(&mut self, now: Instant) {
+        // Seed by one frame interval so the very first visible redraw appears
+        // immediately at a soft low alpha instead of waiting an extra blank frame.
+        let started = now.checked_sub(REVEAL_FRAME_INTERVAL).unwrap_or(now);
+        *self = Self::Animating(started);
+    }
+
+    pub(super) fn present_alpha(&mut self, now: Instant) -> (u8, Option<Instant>) {
+        match *self {
+            Self::Idle => (255, None),
+            Self::PendingShow => (0, None),
+            Self::Animating(started) => {
+                if now.saturating_duration_since(started) >= REVEAL_DURATION {
+                    *self = Self::Idle;
+                    (255, None)
+                } else {
+                    let alpha = (self.progress(now) * 255.0).round().clamp(1.0, 255.0) as u8;
+                    (alpha, Some(now + REVEAL_FRAME_INTERVAL))
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct SearchLatency {
@@ -44,6 +107,8 @@ pub(super) struct WindowState {
     pub focus_search_box: bool,
     pub input_has_selection: bool,
     pub window_visible: bool,
+    pub pending_focus: bool,
+    pub reveal: RevealAnimation,
     pub was_focused: bool,
     pub last_shown_at: Instant,
     pub last_drag_at: Instant,
@@ -60,6 +125,8 @@ impl WindowState {
             focus_search_box: !start_hidden,
             input_has_selection: false,
             window_visible: !start_hidden,
+            pending_focus: false,
+            reveal: RevealAnimation::Idle,
             was_focused: false,
             last_shown_at: Instant::now(),
             last_drag_at: Instant::now() - Duration::from_secs(10),
