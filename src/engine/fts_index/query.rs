@@ -2,8 +2,67 @@ use super::bigram::gram_key;
 use super::{FtsIndexEngine, TwoCharStrategy};
 use crate::engine::normalize_extensions;
 use crate::model::UnifiedHit;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, ToSql};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
+
+fn is_cjk_only(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| matches!(c, '\u{4e00}'..='\u{9fff}'))
+}
+
+fn contains_ascii_nocase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some((&first_lo, rest)) = needle_lower.split_first() else {
+        return true;
+    };
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first_hi = first_lo.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi)
+            && haystack[i + 1..i + needle_lower.len()].eq_ignore_ascii_case(rest)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn refill_lowercase(buf: &mut String, s: &str) {
+    buf.clear();
+    buf.reserve(s.len());
+    if s.contains('Σ') {
+        buf.push_str(&s.to_lowercase());
+    } else if s.is_ascii() {
+        buf.push_str(s);
+        buf.make_ascii_lowercase();
+    } else {
+        buf.extend(s.chars().flat_map(char::to_lowercase));
+    }
+}
+
+fn build_ext_filter_clause(ext_count: usize) -> String {
+    if ext_count == 0 {
+        return String::new();
+    }
+    if ext_count == 1 {
+        return String::from(" AND f.ext = ?4");
+    }
+    let mut clause = String::with_capacity(16 + ext_count * 4);
+    clause.push_str(" AND f.ext IN (");
+    for i in 0..ext_count {
+        if i > 0 {
+            clause.push_str(", ");
+        }
+        let _ = write!(clause, "?{}", 4 + i);
+    }
+    clause.push(')');
+    clause
+}
 
 pub fn tokenize_content_query(raw: &str) -> Vec<String> {
     const SEP_CHARS: &[char] = &[
@@ -209,14 +268,18 @@ impl FtsIndexEngine {
         let extensions = normalize_extensions(extensions);
 
         // Rank metadata only. A fixed over-fetch factor loses matches when many
-        // higher-ranked documents fail a directory, extension or short-word filter.
+        // higher-ranked documents fail a directory or short-word filter.
+        // Extension filtering is pushed down into SQLite (reusing `idx_files_ext`).
+        let ext_clause = build_ext_filter_clause(extensions.len());
         let (sql, needle, needs_body_check) = if !fts_tokens.is_empty() {
             (
-                "SELECT f.id, f.name, f.path, f.ext
-                 FROM doc_fts JOIN files f ON f.id = doc_fts.rowid
-                 WHERE doc_fts MATCH ?1 AND f.content_ok = 1
-                   AND (?3 OR f.id NOT IN (SELECT file_id FROM image_lines))
-                 ORDER BY doc_fts.rank LIMIT ?2",
+                format!(
+                    "SELECT f.id, f.name, f.path, f.ext
+                     FROM doc_fts JOIN files f ON f.id = doc_fts.rowid
+                     WHERE doc_fts MATCH ?1 AND f.content_ok = 1
+                       AND (?3 OR NOT EXISTS (SELECT 1 FROM image_lines i WHERE i.file_id = f.id)){ext_clause}
+                     ORDER BY doc_fts.rank LIMIT ?2"
+                ),
                 fts_tokens.join(" AND "),
                 !required.is_empty(),
             )
@@ -228,29 +291,37 @@ impl FtsIndexEngine {
             // Rank in the small covering index, then fetch names and paths only
             // for the requested page. Scoped queries must filter before limiting.
             (
-                "SELECT d.id,d.name,d.path,d.ext FROM (
-                SELECT f.id,f.mtime_ns FROM gram_fts CROSS JOIN files f INDEXED BY idx_ready_order ON f.id=gram_fts.rowid
-                WHERE gram_fts MATCH ?1 AND f.content_ok=1
-                  AND (?3 OR f.id NOT IN (SELECT file_id FROM image_lines))
-                ORDER BY f.mtime_ns DESC,f.id LIMIT ?2
-              ) x CROSS JOIN files d ON d.id=x.id ORDER BY x.mtime_ns DESC,x.id",
+                String::from(
+                    "SELECT d.id,d.name,d.path,d.ext FROM (
+                    SELECT f.id,f.mtime_ns FROM gram_fts CROSS JOIN files f INDEXED BY idx_ready_order ON f.id=gram_fts.rowid
+                    WHERE gram_fts MATCH ?1 AND f.content_ok=1
+                      AND (?3 OR NOT EXISTS (SELECT 1 FROM image_lines i WHERE i.file_id = f.id))
+                    ORDER BY f.mtime_ns DESC,f.id LIMIT ?2
+                  ) x CROSS JOIN files d ON d.id=x.id ORDER BY x.mtime_ns DESC,x.id",
+                ),
                 gram_key(&lower_tokens[0]),
                 false,
             )
         } else if self.strategy == TwoCharStrategy::BigramIndex {
             (
-                "SELECT f.id, f.name, f.path, f.ext
-                 FROM gram_fts JOIN files f ON f.id = gram_fts.rowid
-                 WHERE gram_fts MATCH ?1 AND f.content_ok = 1
-                   AND (?3 OR f.id NOT IN (SELECT file_id FROM image_lines))
-                 ORDER BY f.mtime_ns DESC, f.id LIMIT ?2",
+                format!(
+                    "SELECT f.id, f.name, f.path, f.ext
+                     FROM gram_fts JOIN files f ON f.id = gram_fts.rowid
+                     WHERE gram_fts MATCH ?1 AND f.content_ok = 1
+                       AND (?3 OR NOT EXISTS (SELECT 1 FROM image_lines i WHERE i.file_id = f.id)){ext_clause}
+                     ORDER BY f.mtime_ns DESC, f.id LIMIT ?2"
+                ),
                 gram_key(&lower_tokens[0]),
                 required.len() > 1,
             )
         } else {
             (
-                "SELECT id, name, path, ext FROM files
-                 WHERE content_ok = 1 AND (?3 OR id NOT IN (SELECT file_id FROM image_lines)) ORDER BY mtime_ns DESC, id LIMIT ?2",
+                format!(
+                    "SELECT f.id, f.name, f.path, f.ext FROM files f
+                     WHERE f.content_ok = 1
+                       AND (?3 OR NOT EXISTS (SELECT 1 FROM image_lines i WHERE i.file_id = f.id)){ext_clause}
+                     ORDER BY f.mtime_ns DESC, f.id LIMIT ?2"
+                ),
                 String::new(),
                 true,
             )
@@ -258,7 +329,7 @@ impl FtsIndexEngine {
 
         // A settings change can precede the scanner's cleanup of old image text.
         let images_enabled = !self.ocr.0.lock().unwrap().dirs.is_empty();
-        let fetch_limit = if scope.is_some() || !extensions.is_empty() || needs_body_check {
+        let fetch_limit = if scope.is_some() || needs_body_check {
             -1
         } else {
             i64::try_from(limit).unwrap_or(-1)
@@ -267,16 +338,29 @@ impl FtsIndexEngine {
         if cancelled() {
             return Ok(Vec::new());
         }
-        let mut candidates = conn.prepare_cached(sql)?;
+        let mut uncached_stmt;
+        let mut cached_stmt;
+        let candidates: &mut rusqlite::Statement<'_> = if extensions.len() <= 8 {
+            cached_stmt = conn.prepare_cached(&sql)?;
+            &mut cached_stmt
+        } else {
+            uncached_stmt = conn.prepare(&sql)?;
+            &mut uncached_stmt
+        };
         let mut bodies = conn.prepare_cached("SELECT body FROM doc_fts WHERE rowid = ?1")?;
-        let mut rows = candidates.query(params![needle, fetch_limit, images_enabled])?;
+        let mut bind_params: Vec<&dyn ToSql> = Vec::with_capacity(3 + extensions.len());
+        bind_params.push(&needle);
+        bind_params.push(&fetch_limit);
+        bind_params.push(&images_enabled);
+        for ext in &extensions {
+            bind_params.push(ext);
+        }
+        let mut rows = candidates.query(bind_params.as_slice())?;
         let mut hits = Vec::new();
+        let mut folded_buf = String::new();
         while hits.len() < limit && !cancelled() {
             let Some(row) = rows.next()? else { break };
             let ext = row.get_ref(3)?.as_str()?;
-            if !extensions.is_empty() && !extensions.iter().any(|e| e == ext) {
-                continue;
-            }
             let path = row.get_ref(2)?.as_str()?;
             if let Some((root, prefix)) = &scope {
                 let lower = path.to_lowercase();
@@ -290,16 +374,42 @@ impl FtsIndexEngine {
                 continue;
             };
             let body = body_row.get_ref(0)?.as_str()?;
-            let folded;
+            let mut has_folded = false;
+            if needs_body_check {
+                // Avoid allocating/lowercasing the whole document for non-matching candidates
+                // when CJK or ASCII case-insensitive scanning can decide directly on `body`.
+                let ascii_fold_safe =
+                    body.is_ascii() || (!body.contains('İ') && !body.contains('K'));
+                let mut all_matched = true;
+                for req in &required {
+                    let matched = if literal || is_cjk_only(req) {
+                        body.contains(req.as_str())
+                    } else if req.is_ascii() && ascii_fold_safe {
+                        contains_ascii_nocase(body.as_bytes(), req.as_bytes())
+                    } else {
+                        if !has_folded {
+                            refill_lowercase(&mut folded_buf, body);
+                            has_folded = true;
+                        }
+                        folded_buf.contains(req.as_str())
+                    };
+                    if !matched {
+                        all_matched = false;
+                        break;
+                    }
+                }
+                if !all_matched {
+                    continue;
+                }
+            }
             let searchable = if literal {
                 body
             } else {
-                folded = body.to_lowercase();
-                &folded
+                if !has_folded {
+                    refill_lowercase(&mut folded_buf, body);
+                }
+                folded_buf.as_str()
             };
-            if needs_body_check && !required.iter().all(|t| searchable.contains(t)) {
-                continue;
-            }
             let snippet = match build_multi_token_snippet(body, searchable, &lower_tokens) {
                 Some(text) => text,
                 // SQLite and Rust differ on some Unicode case folds (e.g. final sigma).

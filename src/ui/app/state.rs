@@ -151,6 +151,7 @@ impl OmniSearchApp {
         self.tools.marked.clear();
         self.query_text.clear();
         self.locked_scope = None;
+        self.show_suggestions = false;
         self.show_preview = false;
         self.preview_cache.clear();
         self.filter_override = QueryIntent::Blended;
@@ -174,6 +175,7 @@ impl OmniSearchApp {
                 self.locked_scope = None;
             }
             self.filter_override = mode;
+            self.show_suggestions = false;
             self.refresh_search();
         }
         self.window.focus_search_box = true;
@@ -186,6 +188,7 @@ impl OmniSearchApp {
             self.query_text = text;
         }
         self.filter_override = next_override;
+        self.show_suggestions = false;
         self.preview_cache.clear();
         self.icon_cache.trim();
     }
@@ -194,13 +197,17 @@ impl OmniSearchApp {
         parse_mode(self.current_mode(), self.locked_scope.clone())
     }
 
-    pub(super) fn suggesting(&self) -> bool {
+    pub(super) fn can_suggest(&self) -> bool {
         should_suggest_apps(
             self.config.suggest_apps,
             &self.query_text,
             self.locked_scope.as_deref(),
             self.filter_override,
         )
+    }
+
+    pub(super) fn suggesting(&self) -> bool {
+        self.show_suggestions && self.can_suggest()
     }
 
     pub(super) fn show_results(&self) -> bool {

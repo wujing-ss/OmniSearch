@@ -177,6 +177,7 @@ impl OmniSearchApp {
                 .clicked()
             {
                 self.locked_scope = None;
+                self.show_suggestions = false;
                 self.window.focus_search_box = true;
                 self.refresh_search();
             }
@@ -187,6 +188,7 @@ impl OmniSearchApp {
             let clear = Rect::from_center_size(pos2(end - 12., y), Vec2::splat(26.));
             if action(ui, "clear", clear, Glyph::Close, "清空搜索内容", false).clicked() {
                 self.query_text.clear();
+                self.show_suggestions = false;
                 self.window.focus_search_box = true;
                 self.refresh_search();
             }
@@ -244,6 +246,7 @@ impl OmniSearchApp {
         }
         if out.response.changed() {
             self.tools.history_pos = None;
+            self.show_suggestions = false;
             let start = Instant::now();
             self.refresh_search();
             if !self.query_text.trim().is_empty() {

@@ -7,6 +7,101 @@ mod updates;
 pub(super) use appearance::Appearance;
 pub(super) use plugins::ImageSearchPlugin;
 
+const ROOT_COUNTS_THROTTLE: Duration = Duration::from_millis(1500);
+
+type RootCountResult = (usize, Vec<(PathBuf, usize)>);
+
+#[derive(Default)]
+pub(super) struct RootCountsState {
+    counts: std::collections::HashMap<PathBuf, usize>,
+    applied_revision: Option<usize>,
+    last_refresh_at: Option<Instant>,
+    generation: u64,
+    in_flight: Option<(u64, std::thread::JoinHandle<RootCountResult>)>,
+}
+
+impl RootCountsState {
+    pub(super) fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.applied_revision = None;
+        self.last_refresh_at = None;
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.invalidate();
+        self.in_flight.take();
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        let finished = self
+            .in_flight
+            .as_ref()
+            .is_some_and(|(_, handle)| handle.is_finished());
+        if !finished {
+            return false;
+        }
+        let (job_gen, handle) = self.in_flight.take().unwrap();
+        if job_gen != self.generation {
+            return false;
+        }
+        if let Ok((rev, items)) = handle.join() {
+            self.counts.clear();
+            for (root, count) in items {
+                self.counts.insert(root, count);
+            }
+            self.applied_revision = Some(rev);
+            self.last_refresh_at = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    fn sync(
+        &mut self,
+        roots: &[PathBuf],
+        revision: usize,
+        coordinator: &Arc<Coordinator>,
+        ctx: &egui::Context,
+    ) {
+        self.poll();
+        if roots.is_empty() {
+            self.counts.clear();
+            self.applied_revision = Some(revision);
+            return;
+        }
+        if self.in_flight.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if self.applied_revision == Some(revision)
+            && roots.iter().all(|r| self.counts.contains_key(r))
+        {
+            return;
+        }
+        if let Some(last) = self.last_refresh_at {
+            let elapsed = last.elapsed();
+            if elapsed < ROOT_COUNTS_THROTTLE {
+                ctx.request_repaint_after(ROOT_COUNTS_THROTTLE.saturating_sub(elapsed));
+                return;
+            }
+        }
+        let job_gen = self.generation;
+        let roots_owned = roots.to_vec();
+        let coordinator = Arc::clone(coordinator);
+        let ctx_clone = ctx.clone();
+        let handle = std::thread::spawn(move || {
+            let items = coordinator.count_by_root(&roots_owned);
+            ctx_clone.request_repaint();
+            (revision, items)
+        });
+        self.in_flight = Some((job_gen, handle));
+    }
+
+    fn get(&self, root: &std::path::Path) -> Option<usize> {
+        self.counts.get(root).copied()
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Page {
     #[default]
@@ -248,7 +343,7 @@ impl OmniSearchApp {
             self.save_glow_color();
         }
         if reload && !shutting_down {
-            self.root_counts_revision = None;
+            self.root_counts.invalidate();
             if let Err(e) = self.config.save() {
                 self.set_toast(format!("保存配置失败：{e}"));
             } else {
@@ -296,12 +391,14 @@ impl OmniSearchApp {
         }
         ui.add_space(9.);
         let revision = self.coordinator.content_revision();
-        if self.root_counts_revision != Some(revision) {
-            self.root_counts = self.coordinator.count_by_root(&self.config.index_roots);
-            self.root_counts_revision = Some(revision);
-        }
+        self.root_counts.sync(
+            &self.config.index_roots,
+            revision,
+            &self.coordinator,
+            ui.ctx(),
+        );
         let mut remove = None;
-        for (idx, (root, count)) in self.root_counts.iter().enumerate() {
+        for (idx, root) in self.config.index_roots.iter().enumerate() {
             let (r, _) =
                 ui.allocate_exact_size(vec2(ui.available_width() - 6., 52.), Sense::hover());
             let p = ui.painter();
@@ -318,10 +415,14 @@ impl OmniSearchApp {
             );
             ui.interact(text, ui.id().with(("path", idx)), Sense::hover())
                 .on_hover_text(root.display().to_string());
+            let count_label = match self.root_counts.get(root) {
+                Some(count) => format!("{count} 篇文档"),
+                None => "统计中…".to_owned(),
+            };
             p.text(
                 r.right_center() - vec2(50., 0.),
                 Align2::RIGHT_CENTER,
-                format!("{count} 篇文档"),
+                count_label,
                 FontId::proportional(12.),
                 MUTED,
             );
@@ -337,7 +438,7 @@ impl OmniSearchApp {
             }
             rule(ui.painter(), r.left_bottom(), r.right_bottom());
         }
-        if self.root_counts.is_empty() {
+        if self.config.index_roots.is_empty() {
             ui.label(RichText::new("还没有添加搜索目录").color(MUTED));
         }
         if let Some(idx) = remove {
@@ -711,9 +812,12 @@ impl OmniSearchApp {
             ui,
             palette,
             "空搜索推荐",
-            "唤起时展示最多 4 个收藏或常用应用",
+            "空输入时按 ↓ 展示最多 4 个收藏或常用应用",
             &mut self.config.suggest_apps,
         ) {
+            if !self.config.suggest_apps {
+                self.show_suggestions = false;
+            }
             self.refresh_search();
             if let Err(e) = self.config.save() {
                 self.set_toast(format!("保存设置失败：{e}"));
@@ -907,6 +1011,44 @@ mod tests {
             "detail {:?} overlapped right switch track",
             detail_box
         );
+    }
+
+    #[test]
+    fn root_counts_loads_async_throttles_bursts_and_invalidates_immediately() {
+        let (mut app, ctx, db) = super::super::tests::test_app("root-counts-async");
+        let root_a = PathBuf::from(r"D:\MockRootA");
+        let root_b = PathBuf::from(r"D:\MockRootB");
+        app.config.index_roots = vec![root_a.clone()];
+
+        // Initial sync spawns background count immediately without blocking UI.
+        app.root_counts
+            .sync(&app.config.index_roots, 1, &app.coordinator, &ctx);
+        assert!(app.root_counts.in_flight.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !app.root_counts.poll() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.root_counts.get(&root_a), Some(0));
+
+        // Bursting a newer revision inside throttle window must NOT spawn another query immediately.
+        app.root_counts
+            .sync(&app.config.index_roots, 2, &app.coordinator, &ctx);
+        assert!(app.root_counts.in_flight.is_none());
+
+        // Directory change invalidates throttle and stale results, refreshing immediately.
+        app.config.index_roots.push(root_b.clone());
+        app.root_counts.invalidate();
+        app.root_counts
+            .sync(&app.config.index_roots, 2, &app.coordinator, &ctx);
+        assert!(app.root_counts.in_flight.is_some());
+        while !app.root_counts.poll() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.root_counts.get(&root_b), Some(0));
+
+        drop(app);
+        let _ = std::fs::remove_file(db);
     }
 }
 

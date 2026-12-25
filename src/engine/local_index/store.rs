@@ -11,6 +11,7 @@ pub(super) struct IndexStore {
     pub(super) dirs: IndexMap<PathBuf, Directory>,
     pub(super) len: usize,
     dirty: HashSet<PathBuf>,
+    next_dirty_gen: u64,
 }
 
 fn compute_pinyin_initials(name: &str) -> Option<String> {
@@ -47,6 +48,7 @@ pub(super) struct Directory {
     count: usize,
     discarded: usize,
     dirty: bool,
+    dirty_gen: u64,
     pub(super) has_non_ascii: bool,
 }
 
@@ -315,10 +317,10 @@ impl IndexStore {
             dir.insert(name, is_dir, initials.as_deref(), true);
             self.len += 1;
         }
-        if !dir.dirty {
-            dir.dirty = true;
-            self.dirty.insert(parent.to_owned());
-        }
+        self.next_dirty_gen = self.next_dirty_gen.wrapping_add(1);
+        dir.dirty = true;
+        dir.dirty_gen = self.next_dirty_gen;
+        self.dirty.insert(parent.to_owned());
     }
 
     pub(super) fn remove_path_and_children(&mut self, path: &Path) {
@@ -326,6 +328,9 @@ impl IndexStore {
             if let Some(dir) = self.dirs.get_mut(parent) {
                 if let Some(was_dir) = dir.remove(name) {
                     self.len -= 1;
+                    self.next_dirty_gen = self.next_dirty_gen.wrapping_add(1);
+                    dir.dirty = true;
+                    dir.dirty_gen = self.next_dirty_gen;
                     self.dirty.insert(parent.to_owned());
                     if dir.count == 0 {
                         self.dirs.swap_remove(parent);
@@ -341,6 +346,7 @@ impl IndexStore {
                 return true;
             }
             self.len -= dir.count;
+            self.next_dirty_gen = self.next_dirty_gen.wrapping_add(1);
             self.dirty.insert(parent.clone());
             false
         });
@@ -380,6 +386,11 @@ impl IndexStore {
             dir.compact(true);
             if dir.count != old {
                 self.len -= old - dir.count;
+                self.next_dirty_gen = self.next_dirty_gen.wrapping_add(1);
+                if dir.count != 0 {
+                    dir.dirty = true;
+                    dir.dirty_gen = self.next_dirty_gen;
+                }
                 self.dirty.insert(parent.clone());
             }
             dir.count != 0
@@ -394,7 +405,10 @@ struct CachedName<'a>(
     Option<Box<str>>,
 );
 
-/// Restore a directory at a time. The scanner verifies membership before reusing the cache.
+const RESTORE_BATCH_DIRS: usize = 256;
+
+/// Restore directories in batches of 256 to avoid startup write-lock contention.
+/// The scanner verifies membership before reusing the cache.
 pub(super) fn restore(
     db: &Path,
     roots: &[PathBuf],
@@ -411,11 +425,50 @@ pub(super) fn restore(
     }
     // Keep directory records contiguous for the hot linear search loop.
     let count: usize = conn.query_row("SELECT count(*) FROM name_cache", [], |r| r.get(0))?;
-    store.write().unwrap().dirs.reserve_exact(count + 256);
+    store
+        .write()
+        .unwrap()
+        .dirs
+        .reserve_exact(count + RESTORE_BATCH_DIRS);
     let mut stmt =
         conn.prepare("SELECT parent,children FROM name_cache ORDER BY priority, parent")?;
     let mut rows = stmt.query([])?;
     let mut found = false;
+    let mut staged_dirs: Vec<(PathBuf, Directory)> = Vec::with_capacity(RESTORE_BATCH_DIRS);
+    let mut staged_dirty: Vec<PathBuf> = Vec::new();
+
+    let flush_batch = |staged_dirs: &mut Vec<(PathBuf, Directory)>,
+                       staged_dirty: &mut Vec<PathBuf>,
+                       publish: &mut dyn FnMut(usize)|
+     -> bool {
+        if staged_dirs.is_empty() && staged_dirty.is_empty() {
+            return true;
+        }
+        let mut guard = store.write().unwrap();
+        if !current() {
+            return false;
+        }
+        for parent in staged_dirty.drain(..) {
+            guard.dirty.insert(parent);
+        }
+        let had_dirs = !staged_dirs.is_empty();
+        for (parent, mut dir) in staged_dirs.drain(..) {
+            if dir.dirty {
+                guard.next_dirty_gen = guard.next_dirty_gen.wrapping_add(1);
+                dir.dirty_gen = guard.next_dirty_gen;
+                guard.dirty.insert(parent.clone());
+            }
+            guard.len += dir.count;
+            guard.dirs.insert(parent, dir);
+        }
+        let n = guard.len;
+        drop(guard);
+        if had_dirs {
+            publish(n);
+        }
+        true
+    };
+
     while let Some(row) = rows.next()? {
         if !current() {
             return Ok(());
@@ -423,12 +476,22 @@ pub(super) fn restore(
         found = true;
         let parent = PathBuf::from(row.get::<_, String>(0)?);
         if !in_scope(&parent, roots, excluded) {
-            store.write().unwrap().dirty.insert(parent);
+            staged_dirty.push(parent);
+            if staged_dirty.len() >= RESTORE_BATCH_DIRS
+                && !flush_batch(&mut staged_dirs, &mut staged_dirty, &mut publish)
+            {
+                return Ok(());
+            }
             continue;
         }
         let Ok(names) = serde_json::from_slice::<Vec<CachedName>>(row.get_ref(1)?.as_blob()?)
         else {
-            store.write().unwrap().dirty.insert(parent);
+            staged_dirty.push(parent);
+            if staged_dirty.len() >= RESTORE_BATCH_DIRS
+                && !flush_batch(&mut staged_dirs, &mut staged_dirty, &mut publish)
+            {
+                return Ok(());
+            }
             continue;
         };
         let mut dir = Directory {
@@ -461,39 +524,53 @@ pub(super) fn restore(
             }
             dir.insert(raw, is_dir, initials.as_deref(), false);
         }
-        let mut guard = store.write().unwrap();
-        if !current() {
+        staged_dirs.push((parent, dir));
+        if staged_dirs.len() >= RESTORE_BATCH_DIRS
+            && !flush_batch(&mut staged_dirs, &mut staged_dirty, &mut publish)
+        {
             return Ok(());
         }
-        if dir.dirty {
-            guard.dirty.insert(parent.clone());
-        }
-        guard.len += dir.count;
-        guard.dirs.insert(parent, dir);
-        let n = guard.len;
-        drop(guard);
-        publish(n);
     }
+    if !flush_batch(&mut staged_dirs, &mut staged_dirty, &mut publish) {
+        return Ok(());
+    }
+
     // On upgrade the original database only knows files with an indexed body.
     if !found {
         let mut stmt = conn.prepare("SELECT path FROM files")?;
         let mut rows = stmt.query([])?;
+        let mut staged_paths = Vec::with_capacity(RESTORE_BATCH_DIRS);
+        let flush_paths = |paths: &mut Vec<PathBuf>, publish: &mut dyn FnMut(usize)| -> bool {
+            if paths.is_empty() {
+                return true;
+            }
+            let mut guard = store.write().unwrap();
+            if !current() {
+                return false;
+            }
+            for path in paths.drain(..) {
+                guard.upsert(&path, false);
+            }
+            let n = guard.len;
+            drop(guard);
+            publish(n);
+            true
+        };
         while let Some(row) = rows.next()? {
             if !current() {
-                break;
+                return Ok(());
             }
             let path = PathBuf::from(row.get::<_, String>(0)?);
             if in_scope(&path, roots, excluded) {
-                let mut guard = store.write().unwrap();
-                if !current() {
-                    break;
+                staged_paths.push(path);
+                if staged_paths.len() >= RESTORE_BATCH_DIRS
+                    && !flush_paths(&mut staged_paths, &mut publish)
+                {
+                    return Ok(());
                 }
-                guard.upsert(&path, false);
-                let n = guard.len;
-                drop(guard);
-                publish(n);
             }
         }
+        let _ = flush_paths(&mut staged_paths, &mut publish);
     }
     Ok(())
 }
@@ -503,6 +580,15 @@ pub(super) fn persist(
     db: &Path,
     store: &RwLock<IndexStore>,
     current: impl Fn() -> bool,
+) -> anyhow::Result<usize> {
+    persist_with_hook(db, store, current, || {})
+}
+
+fn persist_with_hook(
+    db: &Path,
+    store: &RwLock<IndexStore>,
+    current: impl Fn() -> bool,
+    mut on_unlocked_write: impl FnMut(),
 ) -> anyhow::Result<usize> {
     let dirty: Vec<_> = store.read().unwrap().dirty.iter().cloned().collect();
     if dirty.is_empty() {
@@ -516,18 +602,22 @@ pub(super) fn persist(
             break;
         }
         let mut updates = Vec::with_capacity(batch.len());
-        for parent in batch {
+        let mut snap_gens = Vec::with_capacity(batch.len());
+        {
             let guard = store.read().unwrap();
-            let data = if let Some(dir) = guard.dirs.get(parent) {
-                let rows: Vec<_> = dir
-                    .iter()
-                    .filter_map(|e| Some((e.name.to_str()?, e.is_dir, e.initials)))
-                    .collect();
-                Some(serde_json::to_vec(&rows)?)
-            } else {
-                None
-            };
-            updates.push((parent, data));
+            for parent in batch {
+                if let Some(dir) = guard.dirs.get(parent) {
+                    let rows: Vec<_> = dir
+                        .iter()
+                        .filter_map(|e| Some((e.name.to_str()?, e.is_dir, e.initials)))
+                        .collect();
+                    updates.push((parent, Some(serde_json::to_vec(&rows)?)));
+                    snap_gens.push((parent, Some(dir.dirty_gen)));
+                } else {
+                    updates.push((parent, None));
+                    snap_gens.push((parent, None));
+                }
+            }
         }
         let tx = conn.transaction()?;
         for (parent, data) in updates {
@@ -553,17 +643,94 @@ pub(super) fn persist(
             break;
         }
         tx.commit()?;
+        on_unlocked_write();
         let mut guard = store.write().unwrap();
         if !current() {
             break;
         }
-        for parent in batch {
-            guard.dirty.remove(parent);
-            if let Some(dir) = guard.dirs.get_mut(parent) {
-                dir.dirty = false;
-                dir.offsets = None;
+        for (parent, expected_gen) in snap_gens {
+            match (expected_gen, guard.dirs.get_mut(parent)) {
+                (Some(expected), Some(dir)) if dir.dirty_gen == expected => {
+                    dir.dirty = false;
+                    dir.offsets = None;
+                    guard.dirty.remove(parent);
+                }
+                (None, None) => {
+                    guard.dirty.remove(parent);
+                }
+                _ => {
+                    // Directory mutated, removed, or recreated while SQLite transaction was in flight.
+                }
             }
         }
     }
     Ok(dirty.len())
+}
+
+#[cfg(test)]
+#[test]
+fn persist_preserves_dirty_when_mutated_during_sqlite_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store-race.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE name_cache (
+            parent TEXT PRIMARY KEY,
+            children BLOB NOT NULL,
+            priority INTEGER NOT NULL
+        ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = RwLock::new(IndexStore::default());
+    let root = PathBuf::from(r"D:\RaceRoot");
+    store
+        .write()
+        .unwrap()
+        .upsert(&root.join("first.txt"), false);
+
+    // Simulate a concurrent watcher/scanner upsert occurring after snapshot read but before dirty clear.
+    let wrote = persist_with_hook(
+        &db,
+        &store,
+        || true,
+        || {
+            store
+                .write()
+                .unwrap()
+                .upsert(&root.join("second.txt"), false);
+        },
+    )
+    .unwrap();
+    assert_eq!(wrote, 1);
+    {
+        let guard = store.read().unwrap();
+        assert!(
+            guard.dirty.contains(&root),
+            "concurrently mutated dir must stay dirty"
+        );
+        assert!(guard.dirs.get(&root).unwrap().dirty);
+    }
+
+    // Second persist flushes the newer generation and finally clears dirty.
+    assert_eq!(persist(&db, &store, || true).unwrap(), 1);
+    assert!(store.read().unwrap().dirty.is_empty());
+
+    // Verify batched restore recovers both files and batches publish callbacks.
+    let restored = RwLock::new(IndexStore::default());
+    let mut publishes = Vec::new();
+    restore(
+        &db,
+        std::slice::from_ref(&root),
+        &HashSet::new(),
+        &restored,
+        |n| publishes.push(n),
+        || true,
+    )
+    .unwrap();
+    assert_eq!(publishes, vec![2]);
+    let guard = restored.read().unwrap();
+    assert!(guard.contains_file(&root.join("first.txt")));
+    assert!(guard.contains_file(&root.join("second.txt")));
 }

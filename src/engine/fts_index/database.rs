@@ -1,28 +1,10 @@
 use super::schema::init_schema;
-use rusqlite::{params, Connection, OpenFlags};
+use crate::lifecycle::try_lock_until;
+use rusqlite::{Connection, OpenFlags};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
-
-fn try_lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
-    loop {
-        match mutex.try_lock() {
-            Ok(guard) => return Some(guard),
-            Err(TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return None;
-                }
-                let sleep_for = deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(10));
-                std::thread::sleep(sleep_for);
-            }
-            Err(TryLockError::Poisoned(_)) => return None,
-        }
-    }
-}
 
 pub(super) struct ConnGuard<'a>(MutexGuard<'a, Option<Connection>>);
 
@@ -143,22 +125,51 @@ impl FtsDatabases {
     }
 
     pub(super) fn count_by_root(&self, roots: &[PathBuf]) -> Vec<(PathBuf, usize)> {
+        if roots.is_empty() {
+            return Vec::new();
+        }
         let Ok(conn) = self.lock_read() else {
             return roots.iter().map(|r| (r.clone(), 0)).collect();
         };
         let mut results = Vec::with_capacity(roots.len());
-        for root in roots {
-            let raw = root.to_string_lossy();
-            let clean = raw.trim_end_matches(['\\', '/']);
-            let prefix = descendant_pattern(clean);
-            let count: i64 = conn
+        for chunk in roots.chunks(64) {
+            let mut sql = String::from("SELECT ");
+            let mut bind_values = Vec::with_capacity(chunk.len() * 2);
+            for (i, root) in chunk.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                let p_exact = i * 2 + 1;
+                let p_like = i * 2 + 2;
+                let _ = std::fmt::Write::write_fmt(
+                    &mut sql,
+                    format_args!(
+                        "COALESCE(SUM(CASE WHEN path = ?{p_exact} OR path LIKE ?{p_like} ESCAPE '!' THEN 1 ELSE 0 END), 0)"
+                    ),
+                );
+                let raw = root.to_string_lossy();
+                let clean = raw.trim_end_matches(['\\', '/']).to_owned();
+                let prefix = descendant_pattern(&clean);
+                bind_values.push(clean);
+                bind_values.push(prefix);
+            }
+            sql.push_str(" FROM files WHERE content_ok = 1");
+            let counts = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM files WHERE content_ok = 1 AND (path = ?1 OR path LIKE ?2 ESCAPE '!')",
-                    params![clean, prefix],
-                    |r| r.get(0),
+                    &sql,
+                    rusqlite::params_from_iter(bind_values.iter()),
+                    |row| {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for i in 0..chunk.len() {
+                            out.push(row.get::<_, i64>(i)?.max(0) as usize);
+                        }
+                        Ok(out)
+                    },
                 )
-                .unwrap_or(0);
-            results.push((root.clone(), count.max(0) as usize));
+                .unwrap_or_else(|_| vec![0; chunk.len()]);
+            for (root, count) in chunk.iter().zip(counts) {
+                results.push((root.clone(), count));
+            }
         }
         results
     }

@@ -476,9 +476,9 @@ impl<F: FnOnce(&ActiveEventLoop, &mut StartupReadinessTracker) -> Result<Desktop
                                 Ok(FrameOutcome::SkippedResize) => {
                                     d.sync_surface_size();
                                 }
-                                Ok(
-                                    FrameOutcome::SkippedZeroSize | FrameOutcome::SkippedHidden,
-                                ) => break,
+                                Ok(FrameOutcome::SkippedZeroSize | FrameOutcome::SkippedHidden) => {
+                                    break
+                                }
                                 Err(err) => {
                                     self.error = Some(err);
                                     events.exit();

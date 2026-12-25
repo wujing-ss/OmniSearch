@@ -126,21 +126,6 @@ impl Coordinator {
     }
 
     pub fn shutdown_until(&self, deadline: Instant) -> crate::lifecycle::ShutdownReport {
-        let join_until = |handle: thread::JoinHandle<()>, until: Instant| -> bool {
-            while !handle.is_finished() {
-                let now = Instant::now();
-                if now >= until {
-                    return false;
-                }
-                thread::sleep(
-                    until
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(10)),
-                );
-            }
-            handle.join().is_ok()
-        };
-
         // 1. Cancel active queries and close search channels.
         self.cancel_search();
         if let Ok(mut tx) = self.requests.lock() {
@@ -153,12 +138,12 @@ impl Coordinator {
         let mut search_workers_stopped = true;
         if let Ok(mut h) = self.filename_worker.lock() {
             if let Some(handle) = h.take() {
-                search_workers_stopped &= join_until(handle, search_deadline);
+                search_workers_stopped &= crate::lifecycle::join_until(handle, search_deadline);
             }
         }
         if let Ok(mut h) = self.content_worker.lock() {
             if let Some(handle) = h.take() {
-                search_workers_stopped &= join_until(handle, search_deadline);
+                search_workers_stopped &= crate::lifecycle::join_until(handle, search_deadline);
             }
         }
 

@@ -26,6 +26,7 @@ impl OmniSearchApp {
             &self.query_text,
             self.filter_override,
             self.locked_scope.as_deref(),
+            self.show_suggestions,
             &self.config,
             &self.apps,
             &self.coordinator,
@@ -123,20 +124,34 @@ impl OmniSearchApp {
     pub(super) fn lock_scope(&mut self, dir: PathBuf) {
         self.locked_scope = Some(dir);
         self.query_text.clear();
+        self.show_suggestions = false;
         self.window.focus_search_box = true;
         self.refresh_search();
     }
 
     pub(super) fn open_at_index(&mut self, idx: usize, ctx: &egui::Context) {
+        self.open_at_index_with(idx, ctx, false);
+    }
+
+    pub(super) fn open_at_index_with(&mut self, idx: usize, ctx: &egui::Context, elevate: bool) {
         let Some(hit) = self.search.results.hits.get(idx) else {
             return;
         };
+        let work_dir = self.locked_scope.as_deref();
         let opened = match hit {
-            UnifiedHit::App { path, .. } => crate::platform::apps::launch(path),
+            UnifiedHit::App { path, .. } => {
+                crate::platform::apps::launch_in(path, work_dir, elevate)
+            }
+            _ if elevate => crate::platform::apps::launch_in(hit.path(), None, true),
             _ => actions::open_path(hit.path()),
         };
         if let Err(e) = opened {
-            self.set_toast(format!("打开失败: {e}"));
+            let label = if elevate {
+                "管理员启动失败"
+            } else {
+                "打开失败"
+            };
+            self.set_toast(format!("{label}: {e}"));
             return;
         }
 

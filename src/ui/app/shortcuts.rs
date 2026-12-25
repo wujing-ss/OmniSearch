@@ -91,7 +91,8 @@ impl OmniSearchApp {
             self.select_mode(modes[(idx + 1) % modes.len()]);
             return;
         }
-        if (self.query_text.is_empty() || self.tools.history_pos.is_some())
+        if !self.suggesting()
+            && (self.query_text.is_empty() || self.tools.history_pos.is_some())
             && !self.tools.history.is_empty()
             && pressed(Modifiers::NONE, Key::ArrowUp)
         {
@@ -102,6 +103,7 @@ impl OmniSearchApp {
             self.tools.history_pos = Some(pos);
             self.query_text = self.tools.history[pos].clone();
             self.filter_override = QueryIntent::Blended;
+            self.show_suggestions = false;
             self.refresh_search();
             return;
         }
@@ -153,14 +155,30 @@ impl OmniSearchApp {
         }
 
         // Leave horizontal arrows to the text cursor.
-        for (key, delta) in [(Key::ArrowDown, 1), (Key::ArrowUp, -1)] {
-            if pressed(Modifiers::NONE, key) && total > 0 {
-                self.search.results.move_selection(delta);
+        if pressed(Modifiers::NONE, Key::ArrowDown) {
+            if self.can_suggest() && !self.show_suggestions {
+                self.show_suggestions = true;
+                self.refresh_search();
+                if self.search.results.hits.is_empty() && !self.apps.loading() {
+                    self.show_suggestions = false;
+                }
+            } else if total > 0 {
+                self.search.results.move_selection(1);
+                self.scroll_to_selection = true;
+            }
+        } else if pressed(Modifiers::NONE, Key::ArrowUp) {
+            if self.suggesting() && self.search.results.selected_idx == 0 {
+                self.show_suggestions = false;
+                self.refresh_search();
+            } else if total > 0 {
+                self.search.results.move_selection(-1);
                 self.scroll_to_selection = true;
             }
         }
 
-        if pressed(Modifiers::CTRL, Key::Enter) {
+        if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::Enter) {
+            self.open_at_index_with(self.search.results.selected_idx, ctx, true);
+        } else if pressed(Modifiers::CTRL, Key::Enter) {
             self.reveal_selected();
         } else if pressed(Modifiers::NONE, Key::Enter) {
             self.open_at_index(self.search.results.selected_idx, ctx);
@@ -299,7 +317,11 @@ impl OmniSearchApp {
                             save = true;
                         }
                         if ui.button("以管理员身份运行").clicked() {
-                            if let Err(e) = crate::platform::apps::launch_with(path, true) {
+                            if let Err(e) = crate::platform::apps::launch_in(
+                                path,
+                                self.locked_scope.as_deref(),
+                                true,
+                            ) {
                                 self.set_toast(format!("此应用无法提升权限 · {e}"));
                             }
                             close = true;

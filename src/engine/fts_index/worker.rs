@@ -1,8 +1,8 @@
 use super::database::metadata_mtime_ns;
 use super::progress::Meter;
 use super::scheduler::{ExtractionTask, PrioritizedTask};
-use super::writer::ExtractedBatchItem;
-use super::FtsIndexEngine;
+use super::writer::{ExtractedBatchItem, PreparedBody};
+use super::{FtsIndexEngine, TwoCharStrategy};
 use crate::extract::extract_document_text;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -24,7 +24,10 @@ impl Drop for RapidLease<'_> {
     }
 }
 
-pub(super) fn extract_task_for_batch(task: &ExtractionTask) -> ExtractedBatchItem {
+pub(super) fn extract_task_for_batch(
+    task: &ExtractionTask,
+    strategy: TwoCharStrategy,
+) -> ExtractedBatchItem {
     let Ok(meta) = std::fs::metadata(&task.path) else {
         return ExtractedBatchItem::Failure(task.clone(), "无法读取文件属性".into());
     };
@@ -48,7 +51,7 @@ pub(super) fn extract_task_for_batch(task: &ExtractionTask) -> ExtractedBatchIte
             if body.trim().is_empty() {
                 return ExtractedBatchItem::Failure(task.clone(), "未提取到文本".into());
             }
-            ExtractedBatchItem::Success(task.clone(), body)
+            ExtractedBatchItem::Success(task.clone(), PreparedBody::prepare(body, strategy))
         }
         Err(e) => ExtractedBatchItem::Failure(task.clone(), e.to_string()),
     }
@@ -90,7 +93,7 @@ impl FtsIndexEngine {
                             }
                         }
                     };
-                    let item = extract_task_for_batch(&task);
+                    let item = extract_task_for_batch(&task, engine.strategy);
                     let send_ok = tx.send(item).is_ok();
 
                     if let Ok(mut state) = lock.lock() {

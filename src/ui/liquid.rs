@@ -1,57 +1,93 @@
 //! Animated light behind the search surface. The GPU interpolates
 //! one small texture, independent of the window's size or monitor DPI.
-use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, ImageData, Painter, Rect, TextureHandle, TextureOptions, Vec2};
+use std::sync::Arc;
 use std::time::Duration;
 
 const WIDTH: usize = 120;
 const HEIGHT: usize = 64;
 const PERIOD: f64 = 10.0;
+const ACTIVE_INTERVAL: f64 = 1.0 / 30.0;
 
-#[derive(Default)]
 pub(super) struct Liquid {
     texture: Option<TextureHandle>,
+    buffer: Arc<ColorImage>,
+    phase: f64,
+    last_anim_time: Option<f64>,
     updated_at: f64,
     size: Vec2,
     color: [u8; 3],
+}
+
+impl Default for Liquid {
+    fn default() -> Self {
+        Self {
+            texture: None,
+            buffer: Arc::new(ColorImage::new([WIDTH, HEIGHT], Color32::TRANSPARENT)),
+            phase: 0.0,
+            last_anim_time: None,
+            updated_at: 0.0,
+            size: Vec2::ZERO,
+            color: [0; 3],
+        }
+    }
 }
 
 impl Liquid {
     pub fn paint(&mut self, p: &Painter, rect: Rect, size: Vec2, color: [u8; 3], moving: bool) {
         let ctx = p.ctx();
         let (time, focused) = ctx.input(|i| (i.time, i.focused));
-        let phase = if moving { time } else { 0. };
-        let interval = if focused { 1. / 30. } else { 1. / 12. };
+        let active = moving && focused;
         let dirty = self.size != size || self.color != color;
-        let texture = if let Some(texture) = &mut self.texture {
-            if dirty || (moving && time - self.updated_at >= interval) {
-                texture.set(frame(phase, size, color), TextureOptions::LINEAR);
-                self.updated_at = time;
+
+        if !active {
+            self.last_anim_time = None;
+        }
+
+        let due = active && (time - self.updated_at >= ACTIVE_INTERVAL || time < self.updated_at);
+        if self.texture.is_none() || dirty || due {
+            if active {
+                if let Some(prev) = self.last_anim_time {
+                    let dt = (time - prev).max(0.0);
+                    self.phase = (self.phase + dt).rem_euclid(PERIOD);
+                }
+                self.last_anim_time = Some(time);
+            } else if !moving {
+                self.phase = 0.0;
             }
-            texture
-        } else {
+            fill_frame(Arc::make_mut(&mut self.buffer), self.phase, size, color);
+            let data = ImageData::Color(Arc::clone(&self.buffer));
+            match &mut self.texture {
+                Some(texture) => texture.set(data, TextureOptions::LINEAR),
+                None => {
+                    self.texture =
+                        Some(ctx.load_texture("search-light", data, TextureOptions::LINEAR));
+                }
+            }
             self.updated_at = time;
-            self.texture.insert(ctx.load_texture(
-                "search-light",
-                frame(phase, size, color),
-                TextureOptions::LINEAR,
-            ))
-        };
-        self.color = color;
-        self.size = size;
-        if moving {
-            let wait = (interval - (time - self.updated_at)).clamp(0.001, interval);
+            self.color = color;
+            self.size = size;
+        } else if active && self.last_anim_time.is_none() {
+            self.last_anim_time = Some(time);
+        }
+
+        if active {
+            let elapsed = (time - self.updated_at).max(0.0);
+            let wait = (ACTIVE_INTERVAL - elapsed).clamp(0.001, ACTIVE_INTERVAL);
             ctx.request_repaint_after(Duration::from_secs_f64(wait));
         }
-        crate::ui::theme::paint_image(p, texture.id(), rect);
+        if let Some(texture) = &self.texture {
+            crate::ui::theme::paint_image(p, texture.id(), rect);
+        }
     }
 }
 
 // Soft, overlapping lobes move through a warped coordinate field, so the
 // light changes shape as it travels. All components loop at the same seam.
-fn frame(time: f64, size: Vec2, color: [u8; 3]) -> ColorImage {
+fn fill_frame(image: &mut ColorImage, time: f64, size: Vec2, color: [u8; 3]) {
+    debug_assert_eq!(image.size, [WIDTH, HEIGHT]);
     let [red, green, blue] = color.map(f32::from);
     let t = (time.rem_euclid(PERIOD) / PERIOD) as f32 * std::f32::consts::TAU;
-    let mut image = ColorImage::new([WIDTH, HEIGHT], Color32::WHITE);
     let drift = 0.28 * t.sin();
     let upper = 0.55 + 0.32 * (t + 0.95).cos();
     let lower = 0.45 + 0.36 * (t - 0.3).sin();
@@ -112,6 +148,12 @@ fn frame(time: f64, size: Vec2, color: [u8; 3]) -> ColorImage {
                 Color32::from_rgba_premultiplied(channel(r), channel(g), channel(b), channel(255.));
         }
     }
+}
+
+#[cfg(test)]
+fn frame(time: f64, size: Vec2, color: [u8; 3]) -> ColorImage {
+    let mut image = ColorImage::new([WIDTH, HEIGHT], Color32::WHITE);
+    fill_frame(&mut image, time, size, color);
     image
 }
 
@@ -185,5 +227,55 @@ mod tests {
             .all(|(a, b)| a.a() == b.a()));
         assert!(pink.pixels.iter().any(|c| c.r() > c.b() && c.a() > 180));
         assert_eq!(pink.pixels, frame(PERIOD, size, [255, 132, 192]).pixels);
+    }
+
+    #[test]
+    fn reuses_pixel_buffer_and_sleeps_at_zero_fps_when_unfocused() {
+        let ctx = egui::Context::default();
+        let mut liquid = Liquid::default();
+        let initial_ptr = liquid.buffer.pixels.as_ptr();
+        let size = Vec2::new(BAR_WIDTH, COMPACT_HEIGHT);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+
+        let run_frame = |liquid: &mut Liquid, time: f64, focused: bool| -> Duration {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                focused,
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        liquid.paint(ui.painter(), rect, size, default_glow_color(), true);
+                    });
+            });
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |v| v.repaint_delay)
+        };
+
+        // Focused frame animates (~33ms wake) and reuses preallocated pixel Vec once uploaded.
+        let focused_delay = run_frame(&mut liquid, 0.0, true);
+        assert!(focused_delay <= Duration::from_millis(40));
+        let ptr_after_first = liquid.buffer.pixels.as_ptr();
+        assert_eq!(initial_ptr, ptr_after_first);
+
+        let focused_delay_2 = run_frame(&mut liquid, 0.05, true);
+        assert!(focused_delay_2 <= Duration::from_millis(40));
+        assert_eq!(ptr_after_first, liquid.buffer.pixels.as_ptr());
+        let paused_phase = liquid.phase;
+        assert!(paused_phase > 0.0);
+
+        // Unfocused (e.g. pinned search bar on desktop): 0 FPS wakeups (`Duration::MAX`).
+        let unfocused_delay = run_frame(&mut liquid, 0.10, false);
+        assert_eq!(unfocused_delay, Duration::MAX);
+        assert_eq!(liquid.phase, paused_phase);
+
+        // Regaining focus 4 seconds later resumes from paused_phase without teleporting.
+        let refocused_delay = run_frame(&mut liquid, 4.10, true);
+        assert!(refocused_delay <= Duration::from_millis(40));
+        assert_eq!(liquid.phase, paused_phase);
     }
 }

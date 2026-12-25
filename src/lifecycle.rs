@@ -16,6 +16,51 @@ pub const RESTART_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RESTART_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(6);
 
+pub fn try_lock_until<T>(
+    mutex: &Mutex<T>,
+    deadline: Instant,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+        }
+    }
+}
+
+pub fn try_join_until<T>(
+    handle: std::thread::JoinHandle<T>,
+    deadline: Instant,
+) -> Option<std::thread::Result<T>> {
+    while !handle.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(10)),
+        );
+    }
+    Some(handle.join())
+}
+
+pub fn join_until<T>(handle: std::thread::JoinHandle<T>, deadline: Instant) -> bool {
+    matches!(try_join_until(handle, deadline), Some(Ok(_)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockAcquireError {
     AlreadyRunning,

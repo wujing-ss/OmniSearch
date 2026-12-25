@@ -172,6 +172,12 @@ impl OmniSearchApp {
             let mut rows = region(ui, "list", items);
             rows.spacing_mut().item_spacing.y = ROW_GAP;
             let mut action = None;
+            let scope_name = self.locked_scope.as_deref().map(|p| {
+                p.file_name()
+                    .unwrap_or(p.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+            });
             egui::ScrollArea::vertical()
                 .id_salt("results_scroll")
                 .auto_shrink([false, false])
@@ -211,6 +217,7 @@ impl OmniSearchApp {
                             selected,
                             palette,
                             &parsed.keyword,
+                            scope_name.as_deref(),
                             self.search.is_visual_hit(idx),
                             resp,
                             &mut self.icon_cache,
@@ -464,6 +471,7 @@ fn result_row(
     selected: bool,
     palette: Palette,
     keyword: &str,
+    scope_name: Option<&str>,
     visual: bool,
     resp: egui::Response,
     icons: &mut IconTextureCache,
@@ -516,9 +524,16 @@ fn result_row(
     }
     paint_line(p, band(20., text_end), title);
     if let UnifiedHit::App { alias, .. } = hit {
-        let detail = alias
-            .as_ref()
-            .map_or_else(|| "Windows 应用".to_owned(), |a| format!("应用  ·  {a}"));
+        let detail = if let Some(scope) = scope_name {
+            alias.as_ref().map_or_else(
+                || format!("在 {scope} 中打开"),
+                |a| format!("在 {scope} 中打开  ·  {a}"),
+            )
+        } else {
+            alias
+                .as_ref()
+                .map_or_else(|| "Windows 应用".to_owned(), |a| format!("应用  ·  {a}"))
+        };
         line_text(
             p,
             band(43., text_end),
@@ -596,7 +611,7 @@ fn result_row(
             .interact(hint, resp.id.with("open"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if app {
-                "启动应用  ·  Enter"
+                "启动应用  ·  Enter\n管理员运行  ·  Ctrl+Shift+Enter"
             } else {
                 "打开  ·  Enter"
             });

@@ -71,11 +71,13 @@ impl SearchSession {
         self.visual_start.is_some_and(|start| idx >= start)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         query_text: &str,
         filter_override: QueryIntent,
         locked_scope: Option<&Path>,
+        show_suggestions: bool,
         config: &AppConfig,
         apps: &Catalog,
         coordinator: &Coordinator,
@@ -89,12 +91,13 @@ impl SearchSession {
 
         let mode = query_mode(query_text, filter_override, config.content_types.ocr);
         let parsed = parse_mode(mode, locked_scope.map(PathBuf::from));
-        let suggesting = should_suggest_apps(
-            config.suggest_apps,
-            query_text,
-            locked_scope,
-            filter_override,
-        );
+        let suggesting = show_suggestions
+            && should_suggest_apps(
+                config.suggest_apps,
+                query_text,
+                locked_scope,
+                filter_override,
+            );
 
         let ranking = coordinator.usage().snapshot();
         let app_provider = ApplicationProvider::new(apps, &ranking);
@@ -103,6 +106,8 @@ impl SearchSession {
             if suggesting {
                 let hits = app_provider.suggestions();
                 self.results.set_filename_hits(hits);
+            } else {
+                self.results.reset();
             }
             self.cancel(coordinator);
             return;
@@ -251,6 +256,7 @@ mod tests {
             "a",
             QueryIntent::Blended,
             None,
+            false,
             &config,
             &apps,
             &coordinator,
@@ -259,6 +265,7 @@ mod tests {
             "ar",
             QueryIntent::Blended,
             None,
+            false,
             &config,
             &apps,
             &coordinator,
@@ -267,6 +274,7 @@ mod tests {
             "arm",
             QueryIntent::Blended,
             None,
+            false,
             &config,
             &apps,
             &coordinator,
@@ -339,6 +347,7 @@ mod tests {
             "猫",
             QueryIntent::Images,
             None,
+            false,
             &config,
             &apps,
             &coordinator,
@@ -362,6 +371,7 @@ mod tests {
             "猫",
             QueryIntent::Images,
             None,
+            false,
             &config,
             &apps,
             &coordinator,

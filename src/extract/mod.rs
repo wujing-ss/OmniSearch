@@ -68,4 +68,15 @@ mod tests {
         assert!(is_supported_content_ext("pptx"));
         assert!(is_supported_content_ext("pdf"));
     }
+
+    #[test]
+    fn corrupted_pdf_and_panic_unwind_are_isolated() {
+        let caught = std::panic::catch_unwind(|| panic!("simulated pdf parser panic"));
+        assert!(caught.is_err(), "release profile must preserve unwind");
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad_pdf = dir.path().join("corrupted.pdf");
+        std::fs::write(&bad_pdf, b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 99 0 R >>\ntrailer\n<< /Root 1 0 R >>\n%%EOF").unwrap();
+        assert!(extract_pdf_text(&bad_pdf, MAX_EXTRACT_CHARS).is_err());
+    }
 }

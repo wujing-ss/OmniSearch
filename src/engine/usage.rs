@@ -3,7 +3,7 @@ use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CAPACITY: usize = 2000;
@@ -113,6 +113,9 @@ impl Usage {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_millis(100))?;
         conn.execute_batch("
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 100;
             CREATE TABLE IF NOT EXISTS choices(q TEXT,path TEXT,n INTEGER,stamp INTEGER,PRIMARY KEY(q,path));
             CREATE TABLE IF NOT EXISTS usage(path TEXT PRIMARY KEY, opens INTEGER NOT NULL, last INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS preference(id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL);
@@ -161,34 +164,19 @@ impl Usage {
     }
 
     pub fn close_until(&self, deadline: Instant) -> bool {
-        loop {
-            match self.0.try_lock() {
-                Ok(mut state) => {
-                    if let Some(conn) = state.conn.take() {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining >= Duration::from_millis(40) {
-                            let cp_timeout = (remaining / 4).min(Duration::from_millis(100));
-                            let _ = conn.busy_timeout(cp_timeout);
-                            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                        }
-                        drop(conn);
-                    }
-                    return true;
-                }
-                Err(TryLockError::WouldBlock) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return false;
-                    }
-                    std::thread::sleep(
-                        deadline
-                            .saturating_duration_since(now)
-                            .min(Duration::from_millis(10)),
-                    );
-                }
-                Err(TryLockError::Poisoned(_)) => return false,
+        let Some(mut state) = crate::lifecycle::try_lock_until(&self.0, deadline) else {
+            return false;
+        };
+        if let Some(conn) = state.conn.take() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining >= Duration::from_millis(40) {
+                let cp_timeout = (remaining / 4).min(Duration::from_millis(100));
+                let _ = conn.busy_timeout(cp_timeout);
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             }
+            drop(conn);
         }
+        true
     }
 
     pub fn snapshot(&self) -> Arc<Ranking> {
@@ -389,6 +377,34 @@ mod tests {
             u.clear().unwrap();
         }
         assert!(Usage::open(&db).unwrap().snapshot().paths.is_empty());
-        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn wal_and_normal_sync_enabled_and_close_until_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage-wal.db");
+        let u = Usage::open(&db).unwrap();
+        u.record_choice(Path::new(r"D:\code\demo.rs"), "demo")
+            .unwrap();
+        {
+            let state = u.0.lock().unwrap();
+            let conn = state.conn.as_ref().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let sync: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            assert_eq!(sync, 1); // NORMAL
+        }
+        assert!(u.close_until(Instant::now() + Duration::from_secs(1)));
+        let wal = dir.path().join("usage-wal.db-wal");
+        if wal.exists() {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        }
     }
 }

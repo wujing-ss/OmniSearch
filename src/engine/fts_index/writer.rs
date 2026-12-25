@@ -1,4 +1,4 @@
-use super::bigram::insert_grams;
+use super::bigram::{build_grams, insert_grams, insert_precomputed_grams};
 use super::database::{descendant_pattern, metadata_mtime_ns, FtsDatabases};
 use super::progress::Meter;
 use super::scheduler::{ExtractionTask, PrioritizedTask};
@@ -14,9 +14,32 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub(super) struct PreparedBody {
+    pub body: String,
+    pub grams: Option<String>,
+}
+
+impl PreparedBody {
+    pub(super) fn prepare(raw_body: String, strategy: TwoCharStrategy) -> Self {
+        let body = match normalize_body(&raw_body) {
+            std::borrow::Cow::Borrowed(_) => raw_body,
+            std::borrow::Cow::Owned(clean) => clean,
+        };
+        let grams = (strategy == TwoCharStrategy::BigramIndex).then(|| build_grams(&body));
+        Self { body, grams }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for PreparedBody {
+    fn from(raw: &str) -> Self {
+        Self::prepare(raw.to_owned(), TwoCharStrategy::BigramIndex)
+    }
+}
+
 pub(super) enum ExtractedBatchItem {
     Image(ExtractionTask, u64, Vec<crate::ocr::Line>),
-    Success(ExtractionTask, String),
+    Success(ExtractionTask, PreparedBody),
     Failure(ExtractionTask, String),
     Skip(ExtractionTask),
 }
@@ -29,13 +52,12 @@ pub(super) fn clear_doc_content_in_tx(tx: &Transaction<'_>, file_id: i64) -> any
     Ok(())
 }
 
-pub(super) fn apply_extraction_in_tx(
+fn begin_extraction_apply_in_tx(
     tx: &Transaction<'_>,
     task: &ExtractionTask,
-    body: Option<&str>,
-    strategy: TwoCharStrategy,
+    has_body: bool,
 ) -> anyhow::Result<bool> {
-    let next_ok: i64 = if body.is_some() { 1 } else { 2 };
+    let next_ok: i64 = if has_body { 1 } else { 2 };
     let updated = tx
         .prepare_cached(
             "UPDATE files
@@ -59,6 +81,41 @@ pub(super) fn apply_extraction_in_tx(
         .execute([task.file_id])?;
     if crate::ocr::FORMATS.contains(&task.ext.as_str()) {
         tx.execute("DELETE FROM image_lines WHERE file_id=?1", [task.file_id])?;
+    }
+    Ok(true)
+}
+
+pub(super) fn apply_prepared_extraction_in_tx(
+    tx: &Transaction<'_>,
+    task: &ExtractionTask,
+    prepared: Option<&PreparedBody>,
+    strategy: TwoCharStrategy,
+) -> anyhow::Result<bool> {
+    if !begin_extraction_apply_in_tx(tx, task, prepared.is_some())? {
+        return Ok(false);
+    }
+    if let Some(prepared) = prepared {
+        tx.prepare_cached("INSERT INTO doc_fts(rowid, body) VALUES (?1, ?2)")?
+            .execute(params![task.file_id, prepared.body])?;
+        if strategy == TwoCharStrategy::BigramIndex {
+            if let Some(grams) = &prepared.grams {
+                insert_precomputed_grams(tx, task.file_id, grams)?;
+            } else {
+                insert_grams(tx, task.file_id, &prepared.body)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn apply_extraction_in_tx(
+    tx: &Transaction<'_>,
+    task: &ExtractionTask,
+    body: Option<&str>,
+    strategy: TwoCharStrategy,
+) -> anyhow::Result<bool> {
+    if !begin_extraction_apply_in_tx(tx, task, body.is_some())? {
+        return Ok(false);
     }
 
     if let Some(body) = body {
@@ -215,7 +272,10 @@ impl FtsIndexEngine {
                         let mut next = Some(item);
                         while let Some(item) = next {
                             bytes += match &item {
-                                ExtractedBatchItem::Success(_, body) => body.capacity(),
+                                ExtractedBatchItem::Success(_, prepared) => {
+                                    prepared.body.capacity()
+                                        + prepared.grams.as_ref().map_or(0, String::capacity)
+                                }
                                 ExtractedBatchItem::Image(_, _, lines) => lines
                                     .iter()
                                     .map(|l| {
@@ -293,11 +353,11 @@ impl FtsIndexEngine {
                             saved[i] = self.save_image_in_tx(&tx, task, lines)?;
                         }
                     }
-                    ExtractedBatchItem::Success(task, body) => {
-                        apply_extraction_in_tx(&tx, task, Some(body), self.strategy)?;
+                    ExtractedBatchItem::Success(task, prepared) => {
+                        apply_prepared_extraction_in_tx(&tx, task, Some(prepared), self.strategy)?;
                     }
                     ExtractedBatchItem::Failure(task, reason) => {
-                        if apply_extraction_in_tx(&tx, task, None, self.strategy)? {
+                        if apply_prepared_extraction_in_tx(&tx, task, None, self.strategy)? {
                             tx.execute(
                                 "INSERT OR REPLACE INTO extraction_errors VALUES(?1,?2)",
                                 params![task.file_id, reason],
@@ -541,6 +601,21 @@ impl FtsIndexEngine {
         let saved = self.save_image_in_tx(&tx, task, lines)?;
         tx.commit()?;
         Ok(saved)
+    }
+
+    #[cfg(test)]
+    pub(super) fn commit_prepared_extraction(
+        &self,
+        task: &ExtractionTask,
+        prepared: &PreparedBody,
+    ) -> anyhow::Result<bool> {
+        let mut conn = self.db.lock_write()?;
+        let tx = conn.transaction()?;
+        let ok = apply_prepared_extraction_in_tx(&tx, task, Some(prepared), self.strategy)?;
+        if ok {
+            tx.commit()?;
+        }
+        Ok(ok)
     }
 
     #[cfg(test)]
